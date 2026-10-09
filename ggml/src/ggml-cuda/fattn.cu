@@ -182,6 +182,25 @@ DECL_FATTN_COMBINE(512);
 
 #undef DECL_FATTN_COMBINE
 
+// GQA-batched vector kernel for decode on GPUs without tensor cores (Pascal):
+// a block handles the G query heads of one KV head and loads each K/V row only once.
+// The template is defined in fattn-vec-gqa.cuh and instantiated in template-instances/fattn-vec-gqa-*.cu.
+template <int D, int G, ggml_type type_K, ggml_type type_V>
+void ggml_cuda_flash_attn_ext_vec_gqa_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+extern template void ggml_cuda_flash_attn_ext_vec_gqa_case< 64, 2, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+extern template void ggml_cuda_flash_attn_ext_vec_gqa_case< 64, 4, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+extern template void ggml_cuda_flash_attn_ext_vec_gqa_case< 64, 6, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+extern template void ggml_cuda_flash_attn_ext_vec_gqa_case< 64, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+extern template void ggml_cuda_flash_attn_ext_vec_gqa_case<128, 2, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+extern template void ggml_cuda_flash_attn_ext_vec_gqa_case<128, 4, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+extern template void ggml_cuda_flash_attn_ext_vec_gqa_case<128, 6, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+extern template void ggml_cuda_flash_attn_ext_vec_gqa_case<128, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+extern template void ggml_cuda_flash_attn_ext_vec_gqa_case<256, 2, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+extern template void ggml_cuda_flash_attn_ext_vec_gqa_case<256, 4, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+extern template void ggml_cuda_flash_attn_ext_vec_gqa_case<256, 6, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+extern template void ggml_cuda_flash_attn_ext_vec_gqa_case<256, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
 #if !defined(GGML_USE_MUSA)
 
 // columns per thread and pass of flash_attn_mask_to_sparse_indices, fewer for 8 queries to limit the registers for the loads
@@ -856,6 +875,40 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
     return nullptr;
 }
 
+// The largest G for which a GQA kernel instance is compiled and that divides the GQA ratio:
+static int ggml_cuda_fattn_vec_gqa_select_g(const int gqa_ratio) {
+    for (const int G : {8, 6, 4, 2}) {
+        if (gqa_ratio % G == 0) {
+            return G;
+        }
+    }
+    return 1;
+}
+
+typedef void (* fattn_vec_gqa_case_t)(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+// GQA-batched vector kernel for the given head size, G and K/V types, nullptr if its instance was not compiled:
+static fattn_vec_gqa_case_t ggml_cuda_get_fattn_vec_gqa_case(const int64_t head_size, const int g, const ggml_type type_K, const ggml_type type_V) {
+#define FATTN_VEC_GQA_CASE(D, G, type_K_case, type_V_case) \
+    if (head_size == (D) && g == (G) && type_K == GGML_TYPE_##type_K_case && type_V == GGML_TYPE_##type_V_case) { \
+        return ggml_cuda_flash_attn_ext_vec_gqa_case<D, G, GGML_TYPE_##type_K_case, GGML_TYPE_##type_V_case>; \
+    }
+    FATTN_VEC_GQA_CASE( 64, 2, Q8_0, Q8_0)
+    FATTN_VEC_GQA_CASE( 64, 4, Q8_0, Q8_0)
+    FATTN_VEC_GQA_CASE( 64, 6, Q8_0, Q8_0)
+    FATTN_VEC_GQA_CASE( 64, 8, Q8_0, Q8_0)
+    FATTN_VEC_GQA_CASE(128, 2, Q8_0, Q8_0)
+    FATTN_VEC_GQA_CASE(128, 4, Q8_0, Q8_0)
+    FATTN_VEC_GQA_CASE(128, 6, Q8_0, Q8_0)
+    FATTN_VEC_GQA_CASE(128, 8, Q8_0, Q8_0)
+    FATTN_VEC_GQA_CASE(256, 2, Q8_0, Q8_0)
+    FATTN_VEC_GQA_CASE(256, 4, Q8_0, Q8_0)
+    FATTN_VEC_GQA_CASE(256, 6, Q8_0, Q8_0)
+    FATTN_VEC_GQA_CASE(256, 8, Q8_0, Q8_0)
+#undef FATTN_VEC_GQA_CASE
+    return nullptr;
+}
+
 static void ggml_cuda_flash_attn_ext_vec(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
@@ -881,6 +934,7 @@ enum best_fattn_kernel {
     BEST_FATTN_KERNEL_NONE    =   0,
     BEST_FATTN_KERNEL_TILE    = 200,
     BEST_FATTN_KERNEL_VEC     = 100,
+    BEST_FATTN_KERNEL_VEC_GQA = 101,
     BEST_FATTN_KERNEL_MMA_F16 = 400,
 };
 
@@ -1165,6 +1219,19 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_MMA_F16;
     }
 
+    // On GPUs without tensor cores (Pascal), a block that handles the G query heads of one KV head
+    // loads each K/V row from DRAM only once, instead of once per query head:
+    if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_VOLTA) {
+        float logit_softcap = 0.0f;
+        memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
+        if (can_use_vector_kernel && Q->ne[1] == 1 && logit_softcap == 0.0f) {
+            const int g = ggml_cuda_fattn_vec_gqa_select_g(gqa_ratio);
+            if (g > 1 && ggml_cuda_get_fattn_vec_gqa_case(Q->ne[0], g, K->type, V->type) != nullptr) {
+                return BEST_FATTN_KERNEL_VEC_GQA;
+            }
+        }
+    }
+
     // If there are no tensor cores available, use the generic tile kernel:
     if (can_use_vector_kernel) {
         if (!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
@@ -1211,6 +1278,11 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
             need_f16_K = K->type == GGML_TYPE_F32 || f16_fallback;
             need_f16_V = V->type == GGML_TYPE_F32 || f16_fallback;
         } break;
+        case BEST_FATTN_KERNEL_VEC_GQA: {
+            // only q8_0 K/V instances are compiled: no f16 conversion
+            need_f16_K = false;
+            need_f16_V = false;
+        } break;
         case BEST_FATTN_KERNEL_NONE:
             break;
     }
@@ -1232,6 +1304,15 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         case BEST_FATTN_KERNEL_VEC:
             ggml_cuda_flash_attn_ext_vec(ctx, dst);
             break;
+        case BEST_FATTN_KERNEL_VEC_GQA: {
+            const ggml_tensor * Q = dst->src[0];
+            const ggml_tensor * K = dst->src[1];
+            const ggml_tensor * V = dst->src[2];
+            const int g = ggml_cuda_fattn_vec_gqa_select_g(Q->ne[2] / K->ne[2]);
+            fattn_vec_gqa_case_t vec_gqa_case = ggml_cuda_get_fattn_vec_gqa_case(Q->ne[0], g, K->type, V->type);
+            GGML_ASSERT(vec_gqa_case != nullptr);
+            vec_gqa_case(ctx, dst);
+        } break;
         case BEST_FATTN_KERNEL_MMA_F16:
             ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
             break;
