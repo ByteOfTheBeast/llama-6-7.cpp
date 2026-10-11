@@ -44,8 +44,7 @@ static __global__ void flash_attn_ext_vec_gqa(
                             const int32_t nb11, const int32_t nb12, const int64_t nb13,
                             const int32_t nb21, const int32_t nb22, const int64_t nb23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
-                            const int32_t nb31, const int32_t nb32, const int64_t nb33,
-        const int KV_q8_0) {
+                            const int32_t nb31, const int32_t nb32, const int64_t nb33) {
     ggml_cuda_pdl_lc();
 
     const char * GGML_CUDA_RESTRICT Q        = Q_ptr;
