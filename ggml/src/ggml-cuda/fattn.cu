@@ -801,8 +801,19 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     bool need_f16_K = false;
     bool need_f16_V = false;
 
+    const int cc = ggml_cuda_info().devices[device].cc;
+
     switch (kernel) {
         case BEST_FATTN_KERNEL_TILE:
+            // P100 with q8_0 KV reads the cache directly and dequantizes during smem staging: no f16 buffers
+            if (ggml_cuda_fattn_tile_read_q8_0(cc, K, V)) {
+                need_f16_K = false;
+                need_f16_V = false;
+            } else {
+                need_f16_K = true;
+                need_f16_V = true;
+            }
+            break;
         case BEST_FATTN_KERNEL_MMA_F16:
             need_f16_K = true;
             need_f16_V = true;
