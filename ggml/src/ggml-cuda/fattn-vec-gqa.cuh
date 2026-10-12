@@ -2,6 +2,7 @@
 
 #include "common.cuh"
 #include "fattn-common.cuh"
+#include "fattn-vec-quant.cuh"
 
 // GQA-batched vector kernel for flash attention decode on GPUs without tensor cores
 // (Pascal sm_60 / sm_61 / sm_62).
@@ -24,14 +25,15 @@
 template<int D, int ncols, int G, ggml_type type_K, ggml_type type_V>
 __launch_bounds__(128, 1)
 static __global__ void flash_attn_ext_vec_gqa(
-        const char * Q_ptr,
-        const char * K_ptr,
-        const char * V_ptr,
-        const char * mask_ptr,
-        const char * sinks_ptr,
-        const int  * KV_max_ptr,
-        float      * dst_ptr,
-        float2     * dst_meta_ptr,
+        const float2 * Q_ptr,
+        const char   * K_ptr,
+        const char   * V_ptr,
+        const half   * mask_ptr,
+        const float  * sinks_ptr,
+        const int    * KV_max_ptr,
+        const int    * KV_rows_ptr,
+        float        * dst_ptr,
+        float2       * dst_meta_ptr,
         const float scale,
         const float max_bias,
         const float m0,
@@ -39,22 +41,29 @@ static __global__ void flash_attn_ext_vec_gqa(
         const uint32_t n_head_log2,
         const float logit_softcap,
         const int32_t ne00, const uint3   ne01, const int32_t ne02, const int32_t ne03,
-                            const int32_t nb01, const int32_t nb02, const int32_t nb03,
+                            const int32_t s01,  const int32_t s02,  const int32_t s03,
         const int32_t ne10, const int32_t ne11, const int32_t ne12, const int32_t ne13,
-                            const int32_t nb11, const int32_t nb12, const int64_t nb13,
-                            const int32_t nb21, const int32_t nb22, const int64_t nb23,
+                            const int32_t s11,  const int32_t s12,  const int64_t s13,
+                            const int32_t s21,  const int32_t s22,  const int64_t s23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
-                            const int32_t nb31, const int32_t nb32, const int64_t nb33) {
+                            const int32_t s31,  const int64_t s32,  const int64_t s33,
+        const fattn_bias_indexed bias) {
     ggml_cuda_pdl_lc();
 
-    const char * GGML_CUDA_RESTRICT Q        = Q_ptr;
-    const char * GGML_CUDA_RESTRICT K        = K_ptr;
-    const char * GGML_CUDA_RESTRICT V        = V_ptr;
-    const char * GGML_CUDA_RESTRICT mask     = mask_ptr;
-    const char * GGML_CUDA_RESTRICT sinks    = sinks_ptr;
-    const int  * GGML_CUDA_RESTRICT KV_max   = KV_max_ptr;
-    float      * GGML_CUDA_RESTRICT dst      = dst_ptr;
-    float2     * GGML_CUDA_RESTRICT dst_meta = dst_meta_ptr;
+    // The body predates the s01/s11/... rename and still spells the strides nb*.
+    const int32_t nb01 = s01, nb02 = s02, nb03 = s03;
+    const int32_t nb11 = s11, nb12 = s12; const int64_t nb13 = s13;
+    const int32_t nb21 = s21, nb22 = s22; const int64_t nb23 = s23;
+    const int32_t nb31 = s31; const int64_t nb32 = s32, nb33 = s33;
+
+    const float2 * GGML_CUDA_RESTRICT Q        = Q_ptr;
+    const char   * GGML_CUDA_RESTRICT K        = K_ptr;
+    const char   * GGML_CUDA_RESTRICT V        = V_ptr;
+    const half   * GGML_CUDA_RESTRICT mask     = mask_ptr;
+    const float  * GGML_CUDA_RESTRICT sinks    = sinks_ptr;
+    const int    * GGML_CUDA_RESTRICT KV_max   = KV_max_ptr;
+    float        * GGML_CUDA_RESTRICT dst      = dst_ptr;
+    float2       * GGML_CUDA_RESTRICT dst_meta = dst_meta_ptr;
 
     // In this kernel Q, K, V are matrices while i, j, k are matrix indices.
 
@@ -594,8 +603,10 @@ void ggml_cuda_flash_attn_ext_vec_gqa_case(ggml_backend_cuda_context & ctx, ggml
 
     float logit_softcap;
     memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
-    // The GQA kernel does not implement logit softcap; the dispatch only routes when it is not used.
+    // The GQA kernel does not implement logit softcap, indexed bias or a per-row
+    // KV list; the dispatch only routes to it when none of those are in use.
     GGML_ASSERT(logit_softcap == 0.0f);
+    GGML_ASSERT(!ggml_flash_attn_ext_bias_is_indexed(dst));
     GGML_ASSERT(Q->ne[1] == 1); // decode only for now
 
     constexpr int ncols_per_block = 1;
@@ -604,7 +615,7 @@ void ggml_cuda_flash_attn_ext_vec_gqa_case(ggml_backend_cuda_context & ctx, ggml
     const bool need_f16_K = type_K == GGML_TYPE_F16;
     const bool need_f16_V = type_V == GGML_TYPE_F16;
     constexpr size_t nbytes_shared = 0;
-    launch_fattn<D, ncols_per_block, G>(ctx, dst, fattn_kernel, 4, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false, false);
+    launch_fattn<D, ncols_per_block, G, char, char>(ctx, dst, fattn_kernel, 4, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false, false);
 }
 
 #define DECL_FATTN_VEC_GQA_CASE(D, G, type_K, type_V) \

@@ -318,6 +318,754 @@ gated_delta_net_cuda(const T *     q,
     }
 }
 
+// ---------------------------------------------------------------------------
+// Chunked parallel-scan kernels for prefill (S_v = 128, keep_rs=false only).
+//
+// The token loop above is a serial state chain. These split the tokens into
+// chunks of C and evaluate each chunk with the closed-form chunk recurrence
+// (T = (I+M)^{-1} matrix built per chunk, state/outputs expressed through it),
+// then chain the chunks. One 512-thread CTA per (sequence, head); 1 CTA/SM.
+//
+// smem rows are padded to 132 floats (16B-aligned, +1 bank/row) so float4 dot
+// products stay bank-conflict-free.
+// ---------------------------------------------------------------------------
+
+// acc[r][c] = (T @ X)[gr*4+r, gc*2+c]; T is [32][36] (upper tri = 0)
+static __device__ __forceinline__ void gdn_chunked_tx(const float * __restrict__ Tsm,
+                                                      const float * __restrict__ X,
+                                                      int xs, int gr, int gc,
+                                                      float acc[4][2]) {
+    #pragma unroll
+    for (int m = 0; m < 32; m++) {
+        const float x0 = X[m*xs + gc*2 + 0];
+        const float x1 = X[m*xs + gc*2 + 1];
+        #pragma unroll
+        for (int r = 0; r < 4; r++) {
+            const float tv = Tsm[(gr*4 + r)*36 + m];
+            acc[r][0] += tv * x0;
+            acc[r][1] += tv * x1;
+        }
+    }
+}
+
+// GDN: S_t = gamma_t S_{t-1} + k_t beta_t (v_t - gamma_t (S_{t-1}^T k_t)), C = 32.
+//
+// Numerics: a strongly decaying head (per-token decay well below 1) drives the
+// chunk cumprod gamma = exp(L) below the fp32 range inside a chunk, so 1/gamma
+// overflows. All gamma factors are therefore balanced by the per-chunk reference
+// r = exp(L_c/2) (L_c = total chunk log-decay): the kernel computes
+//   M1'  = r M1 = beta (T@(V o (r/gamma)) - r T@KS0T)
+//   O    = (gamma_t/r) (r QS0T + ((q.k) o T) @ M1')
+//   S_out = r (r S_in + K^T M1')
+// so every intermediate stays within [exp(-|L_c|/2), exp(|L_c|/2)]. Chunks with
+// |L_c| > 160 would push those products past the fp32 range, so they fall back
+// to the exact sequential recurrence (per-token gamma only, no overflow).
+constexpr int gdn_chunked_gdn_smem_bytes = (32*132 + 32*132 + 32*36 + 96 + 16*132 + 33) * (int)sizeof(float);
+
+__global__ void __launch_bounds__(512, 1)
+gated_delta_net_chunked_gdn(const float * q,
+                            const float * k,
+                            const float * v,
+                            const float * g,
+                            const float * beta,
+                            const float * curr_state,
+                            float *       dst,
+                            float *       state,
+                            int64_t       H,
+                            int64_t       n_tokens,
+                            int64_t       sq1, int64_t sq2, int64_t sq3,
+                            int64_t       sv1, int64_t sv2, int64_t sv3,
+                            int64_t       sb1, int64_t sb2, int64_t sb3,
+                            const uint3   neqk1_magic,
+                            const uint3   rq3_magic,
+                            float         scale,
+                            int64_t       t_start) {
+    constexpr int S_v = 128;
+    constexpr int C = 32;
+    // Strides padded to 33/36 floats (16B-aligned rows) so dots can use float4
+    // and smem banks stay conflict-free (132 = 4*33 -> +1 bank per row).
+    constexpr int KN_S = 132, UO_S = 132, T_S = 36;
+    constexpr int N_KN = C*KN_S, N_UO = C*UO_S, N_T = C*T_S;
+    constexpr int ST_S = 132;                   // S tile row stride (padded)
+    extern __shared__ float smem[];
+    float * Knat = smem;                        // [32][132]
+    float * Uob  = smem + N_KN;                 // [32][132]
+    float * Tsm  = smem + N_KN + N_UO;          // [32][36]
+    float * gam  = Tsm + N_T;                   // [32] rescaled gamma_t = exp(L_t - L_c/2)
+    float * bet  = gam + C;                     // [32]
+    float * invgam = bet + C;                   // [32] rescaled 1/gamma_t = exp(L_c/2 - L_t)
+    float * Stile = invgam + C;                 // [16][132] S tile: Stile[i][col]
+    float * gam_log = Stile + 16*ST_S;          // [32] L_t, log cumprod through token t
+    float * lchunk  = gam_log + C;              // [1]  L_c, total chunk log-decay
+
+    const uint32_t h_idx    = blockIdx.x;
+    const uint32_t sequence = blockIdx.y;
+    const int th = threadIdx.x;
+
+    const uint32_t iq1 = fastmodulo(h_idx, neqk1_magic);
+    const uint32_t iq3 = fastdiv(sequence, rq3_magic);
+
+    const float * k_h = k + (int64_t)iq3 * sq3 + (int64_t)iq1 * sq1 + t_start * sq2;
+    const float * q_h = q + (int64_t)iq3 * sq3 + (int64_t)iq1 * sq1 + t_start * sq2;
+    const float * v_h = v + (int64_t)sequence * sv3 + (int64_t)h_idx * sv1 + t_start * sv2;
+    const float * g_h = g + (int64_t)sequence * sb3 + (int64_t)h_idx * sb1 + t_start * sb2;
+    const float * b_h = beta + (int64_t)sequence * sb3 + (int64_t)h_idx * sb1 + t_start * sb2;
+    float * dst_h = dst + ((int64_t)sequence * n_tokens * H + t_start * H + (int64_t)h_idx) * S_v;
+    const float * s_in0 = curr_state + ((int64_t)sequence * H + (int64_t)h_idx) * S_v * S_v;
+    float * s_out = state + ((int64_t)sequence * H + (int64_t)h_idx) * S_v * S_v;
+
+    for (int i = th; i < N_T; i += 512) Tsm[i] = 0.0f;
+
+    const int n_chunks = (int)((n_tokens - t_start) / C);
+    float accQ[4][2] = {};
+
+    for (int c = 0; c < n_chunks; c++) {
+        const int t0 = c * C;
+
+        // ---- phase 1: log gamma scan (warp 0) in parallel with K -> Knat ----
+        if (th < 32) {
+            const float raw = g_h[(int64_t)(t0 + th) * sb2];
+            float sum = raw;
+            #pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                const float s = __shfl_up_sync(0xffffffffu, sum, off);
+                if (th >= off) sum += s;
+            }
+            gam_log[th] = sum;      // L_t: log cumprod of exp(g) through token t0+th
+            // L_c = total chunk log-decay = the final prefix sum (lane 31).
+            // The shuffle must run on the whole warp: a lane reading a register
+            // of a lane that does not execute the instruction gets garbage.
+            const float ltotal = __shfl_sync(0xffffffffu, sum, 31);
+            if (th == 0) *lchunk = ltotal;
+            bet[th] = b_h[(int64_t)(t0 + th) * sb2];
+        }
+        {
+            const int tl = th / 16;
+            const int i0 = 8 * (th % 16);
+            const float4 * kr = reinterpret_cast<const float4 *>(k_h + (int64_t)(t0 + tl) * sq2 + i0);
+            *reinterpret_cast<float4 *>(Knat + tl*KN_S + i0)     = kr[0];
+            *reinterpret_cast<float4 *>(Knat + tl*KN_S + i0 + 4) = kr[1];
+        }
+        __syncthreads();
+        // The rescaled intermediates stay below the fp32 range only for
+        // |L_c| <= ~160 (the T@(V/r) products scale with exp(|L_c|/2));
+        // beyond that, run the chunk with the exact sequential recurrence
+        // (the same math as gated_delta_net_cuda, per-token gamma only).
+        if (fabsf(*lchunk) > 160.0f) {
+            const float * Sbuf = (c == 0 ? s_in0 : s_out);
+            float * kvs = Stile;                     // [4][128] per-column partials
+            const int col = th % 128, seg = th / 128; // 4 threads per state column
+            const int i0 = seg * 32;
+            float Ss[32];
+            #pragma unroll
+            for (int j = 0; j < 32; j++)
+                Ss[j] = Sbuf[col*S_v + i0 + j];
+            for (int tt = t0; tt < t0 + C; tt++) {
+                const float gv = expf(g_h[(int64_t)tt * sb2]);
+                const float bv = b_h[(int64_t)tt * sb2];
+                const float * kt = k_h + (int64_t)tt * sq2;
+                const float * qt = q_h + (int64_t)tt * sq2;
+                float kvp = 0.0f, atp = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 32; j++)
+                    kvp = fmaf(kt[i0 + j], Ss[j], kvp);
+                kvs[col + seg*S_v] = kvp;
+                __syncthreads();
+                const float kv = kvs[col] + kvs[col + S_v] + kvs[col + 2*S_v] + kvs[col + 3*S_v];
+                const float delta = (v_h[(int64_t)tt * sv2 + col] - gv * kv) * bv;
+                #pragma unroll
+                for (int j = 0; j < 32; j++) {
+                    Ss[j] = gv * Ss[j] + kt[i0 + j] * delta;
+                    atp = fmaf(qt[i0 + j], Ss[j], atp);
+                }
+                kvs[col + seg*S_v] = atp;
+                __syncthreads();
+                dst_h[(int64_t)tt * H * S_v + col] =
+                    (kvs[col] + kvs[col + S_v] + kvs[col + 2*S_v] + kvs[col + 3*S_v]) * scale;
+            }
+            #pragma unroll
+            for (int j = 0; j < 32; j++)
+                s_out[col*S_v + i0 + j] = Ss[j];
+            __syncthreads();
+            continue;
+        }
+        // balanced rescale (see comment above): r = exp(L_c/2), gam = gamma/r, invgam = r/gamma
+        const float hLc = 0.5f * *lchunk;
+        if (th < 32) {
+            gam[th] = expf(gam_log[th] - hLc);
+            invgam[th] = expf(hLc - gam_log[th]);
+        }
+        const float gcf = expf(hLc);
+        __syncthreads();
+
+        // ---- phase 2: A = tril(beta_m k_i.k_m) into Uob, T = (I+A)^{-1} into Tsm ----
+        // Warp-level dots: lane l takes column j = l; the 128-dim dot is split as
+        // 32 lanes x 4 floats (float4). A rows are independent: warp w does rows w
+        // and w+16. T rows form a sequential chain (row R needs all rows < R), so
+        // warp 0 walks rows 1..31 in order, lane l -> output j = l.
+        {
+            const int w = th / 32, lane = th % 32;
+            #pragma unroll
+            for (int rep = 0; rep < 2; rep++) {
+                const int row = w + rep * 16;
+                if (row > 0 && lane < row) {
+                    const float4 * kr4 = reinterpret_cast<const float4 *>(Knat + row*KN_S);
+                    const float4 * kj4 = reinterpret_cast<const float4 *>(Knat + lane*KN_S);
+                    float4 d = {0.0f, 0.0f, 0.0f, 0.0f};
+                    #pragma unroll
+                    for (int i4 = 0; i4 < S_v/4; i4++) {
+                        const float4 a = kr4[i4], b = kj4[i4];
+                        d.x += a.x * b.x; d.y += a.y * b.y;
+                        d.z += a.z * b.z; d.w += a.w * b.w;
+                    }
+                    Uob[row*UO_S + lane] = bet[lane] * (d.x + d.y + d.z + d.w);
+                }
+            }
+            __syncthreads();
+            if (w == 0) {
+                if (lane == 0) Tsm[0*T_S + 0] = 1.0f;
+                for (int row = 1; row < C; row++) {
+                    if (lane == row) Tsm[row*T_S + row] = 1.0f;
+                    float acc = 0.0f;
+                    if (lane < row) {
+                        #pragma unroll 4
+                        for (int m = lane; m < row; m++)
+                            acc = fmaf(-Uob[row*UO_S + m], Tsm[m*T_S + lane], acc);
+                    }
+                    if (lane < row) Tsm[row*T_S + lane] = acc;
+                }
+            }
+        }
+        __syncthreads();
+
+        // ---- phase 3: S pass: KS0T -> Uob (over A), QS0T -> accQ (regs) ----
+        // The 128x128 state streams through 16-i tiles staged in Stile with
+        // coalesced global loads; the per-(col,i) reads then hit smem instead of
+        // scattered 1 KB-strided global lines.
+        {
+            const float * Sbuf = (c == 0 ? s_in0 : s_out);
+            const int gr = th / 64, gc = th % 64;
+            float accK[4][2] = {};
+            accQ[0][0]=accQ[0][1]=accQ[1][0]=accQ[1][1]=accQ[2][0]=accQ[2][1]=accQ[3][0]=accQ[3][1]=0.0f;
+            const float4 * S4g = reinterpret_cast<const float4 *>(Sbuf);
+            const float4 * Q4 = reinterpret_cast<const float4 *>(q_h);
+            const float4 * Kn4 = reinterpret_cast<const float4 *>(Knat);
+            #pragma unroll
+            for (int t16 = 0; t16 < S_v/16; t16++) {
+                const int i0 = t16 * 16;
+                // stage Stile: thread th -> col = th/4, 4 i at i0 + 4*(th%4)
+                {
+                    const int scol = th / 4, si4 = th % 4;
+                    const float4 sv = S4g[scol*(S_v/4) + i0/4 + si4];
+                    #pragma unroll
+                    for (int jj = 0; jj < 4; jj++)
+                        Stile[(si4*4 + jj)*ST_S + scol] = (&sv.x)[jj];
+                }
+                __syncthreads();
+                #pragma unroll
+                for (int it = 0; it < 4; it++) {
+                    float4 kv4[4], qv4[4];
+                    #pragma unroll
+                    for (int r = 0; r < 4; r++) {
+                        kv4[r] = Kn4[(gr*4 + r)*(KN_S/4) + i0/4 + it];
+                        qv4[r] = Q4[(int64_t)(t0 + gr*4 + r) * (sq2/4) + i0/4 + it];
+                    }
+                    #pragma unroll
+                    for (int jj = 0; jj < 4; jj++) {
+                        const int il = it*4 + jj;
+                        const float2 s2 = reinterpret_cast<const float2 *>(Stile)[il*(ST_S/2) + gc];
+                        const float s0 = s2.x, s1 = s2.y;
+                        #pragma unroll
+                        for (int r = 0; r < 4; r++) {
+                            const float * kp = reinterpret_cast<const float *>(&kv4[r]);
+                            const float * qp = reinterpret_cast<const float *>(&qv4[r]);
+                            accK[r][0] += kp[jj] * s0;
+                            accK[r][1] += kp[jj] * s1;
+                            accQ[r][0] += qp[jj] * s0;
+                            accQ[r][1] += qp[jj] * s1;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+            #pragma unroll
+            for (int r = 0; r < 4; r++) {
+                Uob[(gr*4 + r)*UO_S + gc*2 + 0] = accK[r][0];
+                Uob[(gr*4 + r)*UO_S + gc*2 + 1] = accK[r][1];
+            }
+        }
+        __syncthreads();
+
+        // ---- phase 4: Uo = beta * (T @ (V/gamma, from L1)) -> regs ----
+        {
+            const int gr = th / 64, gc = th % 64;
+            float accU[4][2] = {};
+            #pragma unroll
+            for (int m = 0; m < C; m++) {
+                const float ig = invgam[m];
+                const float v0 = v_h[(int64_t)(t0 + m) * sv2 + gc*2 + 0] * ig;
+                const float v1 = v_h[(int64_t)(t0 + m) * sv2 + gc*2 + 1] * ig;
+                #pragma unroll
+                for (int r = 0; r < 4; r++) {
+                    const float tv = Tsm[(gr*4 + r)*T_S + m];
+                    accU[r][0] += tv * v0;
+                    accU[r][1] += tv * v1;
+                }
+            }
+            // ---- phase 5: Ws0 = beta * (T @ KS0T, in Uob); M1 = Uo - Ws0 -> Uob ----
+            float accW[4][2] = {};
+            gdn_chunked_tx(Tsm, Uob, UO_S, gr, gc, accW);
+            __syncthreads();  // all KS0T reads must finish before any M1 write (Uob in-place)
+            #pragma unroll
+            for (int r = 0; r < 4; r++) {
+                const int t = gr*4 + r;
+                // M1' = r M1 = beta (T@V'' - r T@KS0T)
+                Uob[t*UO_S + gc*2 + 0] = bet[t] * (accU[r][0] - gcf * accW[r][0]);
+                Uob[t*UO_S + gc*2 + 1] = bet[t] * (accU[r][1] - gcf * accW[r][1]);
+            }
+        }
+        __syncthreads();
+
+        // ---- phase 6: Mq = gamma_t (q_t . k_m), m <= t -> Tsm ----
+        // Warp-level dots: warp w does rows t = w, w+16; lane l -> m = l.
+        {
+            const int w = th / 32, lane = th % 32;
+            const float4 * Q4 = reinterpret_cast<const float4 *>(q_h);
+            const float4 * Kn4 = reinterpret_cast<const float4 *>(Knat);
+            #pragma unroll
+            for (int rep = 0; rep < 2; rep++) {
+                const int t = w + rep * 16;
+                if (lane <= t) {
+                    const float4 * qt4 = Q4 + (int64_t)(t0 + t) * (sq2/4);
+                    const float4 * km4 = Kn4 + lane*(KN_S/4);
+                    float4 d = {0.0f, 0.0f, 0.0f, 0.0f};
+                    #pragma unroll
+                    for (int i4 = 0; i4 < S_v/4; i4++) {
+                        const float4 a = qt4[i4], b = km4[i4];
+                        d.x += a.x * b.x; d.y += a.y * b.y;
+                        d.z += a.z * b.z; d.w += a.w * b.w;
+                    }
+                    // Mq' = q_t . k_m (the gamma_t factor is applied in phase 7 as gamma_t/r)
+                    Tsm[t*T_S + lane] = (d.x + d.y + d.z + d.w);
+                }
+            }
+        }
+        __syncthreads();
+
+        // ---- phase 7: O = (gamma_t/r) (r QS0T + Mq' @ M1') -> dst ----
+        {
+            const int gr = th / 64, gc = th % 64;
+            float accO[4][2];
+            #pragma unroll
+            for (int r = 0; r < 4; r++) {
+                accO[r][0] = gcf * accQ[r][0];
+                accO[r][1] = gcf * accQ[r][1];
+            }
+            #pragma unroll 4
+            for (int m = 0; m < C; m++) {
+                const float mv0 = Uob[m*UO_S + gc*2 + 0];
+                const float mv1 = Uob[m*UO_S + gc*2 + 1];
+                #pragma unroll
+                for (int r = 0; r < 4; r++) {
+                    const float mq = Tsm[(gr*4 + r)*T_S + m];
+                    accO[r][0] += mq * mv0;
+                    accO[r][1] += mq * mv1;
+                }
+            }
+            #pragma unroll
+            for (int r = 0; r < 4; r++) {
+                const int64_t off = (int64_t)(t0 + gr*4 + r) * H * S_v;
+                dst_h[off + gc*2 + 0] = gam[gr*4 + r] * accO[r][0] * scale;
+                dst_h[off + gc*2 + 1] = gam[gr*4 + r] * accO[r][1] * scale;
+            }
+        }
+        __syncthreads();
+
+        // ---- phase 8: S_out = gamma_c (S + K^T M1) -> state (in-place safe:
+        // each (col,i) is read and written by the same thread) ----
+        // Thread map: i = th%128, col groups cg = cb*4 + th/128 over cb 0..7
+        // (32 groups of 4 cols -> all 128 cols). Per warp the K loads are
+        // conflict-free (i = lane) and the M1 loads hit 4 consecutive banks.
+        {
+            const float * Sbuf = (c == 0 ? s_in0 : s_out);
+            const int cgb = th / 128, i = th % 128;
+            #pragma unroll
+            for (int cb = 0; cb < 8; cb++) {
+                const int cg = cb*4 + cgb;
+                float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                #pragma unroll 4
+                for (int tl = 0; tl < C; tl++) {
+                    const float kt = Knat[tl*KN_S + i];
+                    #pragma unroll
+                    for (int r = 0; r < 4; r++)
+                        acc[r] = fmaf(kt, Uob[tl*UO_S + cg*4 + r], acc[r]);
+                }
+                #pragma unroll
+                for (int r = 0; r < 4; r++)
+                    // S_out = gamma_c (S_in + K^T M1) = r (r S_in + K^T M1')
+                    s_out[(cg*4 + r)*S_v + i] = gcf * (gcf * Sbuf[(cg*4 + r)*S_v + i] + acc[r]);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// KDA: S_t = (exp g_t) o S_{t-1} + k_t beta_t (v_t - ((exp g_t) o S_{t-1})^T k_t), C = 16.
+//
+// Per-dim decay makes the chunk recurrence live in "R space" (R = S divided by the
+// chunk cumprod): R_t = R_{t-1} + beta_t p_t (v_t - qtilde_t^T R_{t-1}) with
+// p_t = k_t / Gcum_t, qtilde_t = Gcum_t o k_t. M[i][m] = beta_m (qtilde_i . p_m),
+// T = (I+M)^{-1}, M1 = beta o T (V - A0) with A0 = (Gcum o K)^T S_in (G_in cancels),
+// S_out = Gcum_C o (S_in + (K o Gcum^{-1})^T M1),
+// O[t]  = ((Gcum_t o q_t)^T S_in) + sum_s beta_s ((Gcum_t o q_t) . p_s) (v_s - a_s),
+// a[t]  = (T@A0)[t] - (T@V)[t] + V[t].
+//
+// Numerics (same treatment as the GDN kernel, per dim d): a strongly decaying
+// dim underflows Gcum[d] inside a chunk and p = k / Gcum overflows. With the
+// per-dim reference r[d] = exp(L_c[d]/2) (L_c[d] = total dim log-decay):
+//   p'   = p o r = k o exp(-Lcum + L_c/2)          (finite)
+//   Kq'  = (Gcum o k) / r = k o exp(Lcum - L_c/2)  (finite; M = beta (Kq' . p') = beta (Kq . p))
+//   A0   = (Kq')^T S_in with r[d] applied per dim in the Spass  (= (Gcum o k)^T S_in)
+//   O    uses (Gcum' o q) . p'  (= (Gcum o q) . p)
+//   S_out = Gcum_C o S_in + r o (p'^T M1)
+//   (Gcum_C = r^2, so Gcum_C o (S_in + (k o Gcum_C^{-1})^T M1) = Gcum_C o S_in + r o (p'^T M1).)
+constexpr int gdn_chunked_kda_smem_bytes = (16*132 + 16*132 + 16*132 + 16*128 + 16*32 + 16*132 + 16 + 3*128) * (int)sizeof(float);
+
+__global__ void __launch_bounds__(512, 1)
+gated_delta_net_chunked_kda(const float * q,
+                            const float * k,
+                            const float * v,
+                            const float * g,
+                            const float * beta,
+                            const float * curr_state,
+                            float *       dst,
+                            float *       state,
+                            int64_t       H,
+                            int64_t       n_tokens,
+                            int64_t       sq1, int64_t sq2, int64_t sq3,
+                            int64_t       sv1, int64_t sv2, int64_t sv3,
+                            int64_t       sb1, int64_t sb2, int64_t sb3,
+                            const uint3   neqk1_magic,
+                            const uint3   rq3_magic,
+                            float         scale,
+                            int64_t       t_start) {
+    constexpr int S_v = 128;
+    constexpr int C = 16;
+    constexpr int KN_S = 132, GC_S = 132, UO_S = 128, T_S = 32, ST_S = 132;
+    extern __shared__ float smem[];
+    float * Knat = smem;                       // [16][132] chunk K -> Kq' = (Gcum o k) / r (P1.5)
+    float * Lcum = smem + C*KN_S;              // [16][132] log cumprod -> Gcum' = Gcum / r (P1.5)
+    float * Kp   = Lcum + C*GC_S;              // [16][132] p' = p o r (p-space K)
+    float * Uob  = Kp + C*KN_S;                // [16][128] M -> A0 -> M1 -> a
+    float * Tsm  = Uob + C*UO_S;               // [16][32]  T -> Mq2 (invbet at Tsm[16..31])
+    float * Stile = Tsm + C*T_S;               // [16][132] S tile staging
+    float * bet  = Stile + 16*ST_S;            // [16]
+    float * invbet = Tsm + 16;                 // [16] (Tsm padding cols 16..31 of row 0)
+    float * rvec   = bet + 16;                 // [128] r[d] = exp(L_c[d]/2)
+    float * hLcvec = rvec + 128;               // [128] L_c[d]/2 (exact)
+    float * gCvec  = hLcvec + 128;             // [128] true Gcum_C[d] = exp(L_c[d])
+
+    const uint32_t h_idx    = blockIdx.x;
+    const uint32_t sequence = blockIdx.y;
+    const int th = threadIdx.x;
+
+    const uint32_t iq1 = fastmodulo(h_idx, neqk1_magic);
+    const uint32_t iq3 = fastdiv(sequence, rq3_magic);
+
+    const float * k_h = k + (int64_t)iq3 * sq3 + (int64_t)iq1 * sq1 + t_start * sq2;
+    const float * q_h = q + (int64_t)iq3 * sq3 + (int64_t)iq1 * sq1 + t_start * sq2;
+    const float * v_h = v + (int64_t)sequence * sv3 + (int64_t)h_idx * sv1 + t_start * sv2;
+    const float * g_h = g + ((int64_t)sequence * sb3 + (int64_t)h_idx * sb1 + t_start * sb2) * S_v;
+    const float * b_h = beta + (int64_t)sequence * sb3 + (int64_t)h_idx * sb1 + t_start * sb2;
+    float * dst_h = dst + ((int64_t)sequence * n_tokens * H + t_start * H + (int64_t)h_idx) * S_v;
+    const float * s_in0 = curr_state + ((int64_t)sequence * H + (int64_t)h_idx) * S_v * S_v;
+    float * s_out = state + ((int64_t)sequence * H + (int64_t)h_idx) * S_v * S_v;
+
+    const float4 * Q4 = reinterpret_cast<const float4 *>(q_h);
+
+    for (int i = th; i < C*T_S; i += 512) Tsm[i] = 0.0f;
+
+    const int n_chunks = (int)((n_tokens - t_start) / C);
+    float accQ[2][2] = {};   // (Gcum o Q)^T S_in, 2 rows x 2 cols per thread (P3/P9 map)
+
+    for (int c = 0; c < n_chunks; c++) {
+        const int t0 = c * C;
+
+        // ---- P1: Lcum[t][d] = cumsum_{s<=t} g_s[d] (log cumprod, no underflow);
+        //      K -> Knat; bet ----
+        {
+            const int d = th % 128;
+            float lg = 0.0f;
+            #pragma unroll
+            for (int t = 0; t < C; t++) {
+                lg += g_h[(int64_t)(t0 + t) * (sb2 * S_v) + d];
+                Lcum[t*GC_S + d] = lg;
+            }
+        }
+        {
+            const int tl = th / 32;
+            const int i0 = 4 * (th % 32);
+            const float4 * kr = reinterpret_cast<const float4 *>(k_h + (int64_t)(t0 + tl) * sq2 + i0);
+            *reinterpret_cast<float4 *>(Knat + tl*KN_S + i0) = kr[0];
+        }
+        if (th < C) {
+            const float b = b_h[(int64_t)(t0 + th) * sb2];
+            bet[th] = b;
+            invbet[th] = __fdividef(1.0f, b);
+        }
+        __syncthreads();
+        // per-dim balanced rescale (see comment above)
+        if (th < S_v) {
+            const float lc = Lcum[(C-1)*GC_S + th];
+            const float hl = 0.5f * lc;
+            hLcvec[th] = hl;
+            rvec[th]   = expf(hl);
+            gCvec[th]  = expf(lc);
+        }
+        __syncthreads();
+        // ---- P1.5: Kp := p' = p o r, Knat := Kq' = (Gcum o k) / r, Lcum := Gcum' = Gcum / r ----
+        for (int i = th; i < C*S_v; i += 512) {
+            const int t = i / S_v, d = i % S_v;
+            const float kv  = Knat[t*KN_S + d];
+            const float lgv = Lcum[t*GC_S + d];
+            const float hl  = hLcvec[d];
+            Kp[t*KN_S + d]   = kv * expf(-lgv + hl);
+            Knat[t*KN_S + d] = kv * expf(lgv - hl);
+            Lcum[t*GC_S + d] = expf(lgv - hl);
+        }
+        __syncthreads();
+        const float4 * K4 = reinterpret_cast<const float4 *>(Knat);
+        const float4 * G4 = reinterpret_cast<const float4 *>(Lcum);
+        const float4 * Kp4 = reinterpret_cast<const float4 *>(Kp);
+
+        // ---- P2: M[t][s] = beta_s (Kq_t . Kp_s) into Uob; T chain into Tsm ----
+        // (Kq = G_t o k_t, Kp = k_s o G_s^{-1}, both precomputed in P1.5.)
+        // 16 warps, one row each (C = 16).
+        {
+            const int w = th / 32, lane = th % 32;
+            const int t = w;
+            if (lane < t) {
+                    const float4 * kt4 = K4 + t*(KN_S/4);
+                    const float4 * kp4 = Kp4 + lane*(KN_S/4);
+                    float4 d4 = {0.0f, 0.0f, 0.0f, 0.0f};
+                    #pragma unroll
+                    for (int i4 = 0; i4 < S_v/4; i4++) {
+                        const float4 kt = kt4[i4], kp = kp4[i4];
+                        d4.x += kt.x * kp.x;
+                        d4.y += kt.y * kp.y;
+                        d4.z += kt.z * kp.z;
+                        d4.w += kt.w * kp.w;
+                    }
+                    Uob[t*UO_S + lane] = bet[lane] * (d4.x + d4.y + d4.z + d4.w);
+            }
+            __syncthreads();
+            // T = (I+M)^{-1}: warp w computes column s = w (columns are independent);
+            // T[t][s] = -sum_{m=s}^{t-1} M[t][m] T[m][s] (m-sum over the warp), T[s][s] = 1.
+            if (lane == 0) Tsm[w*T_S + w] = 1.0f;
+            __syncwarp();
+            for (int t2 = w + 1; t2 < C; t2++) {
+                const int active = t2 - w;
+                float v = 0.0f;
+                if (lane < active)
+                    v = -Uob[t2*UO_S + (w + lane)] * Tsm[(w + lane)*T_S + w];
+                #pragma unroll
+                for (int off = 1; off < 32; off <<= 1)
+                    v += __shfl_down_sync(0xffffffffu, v, off);
+                if (lane == 0) Tsm[t2*T_S + w] = v;
+                __syncwarp();
+            }
+        }
+        __syncthreads();
+
+        // ---- P3: Spass: A0 = (Gcum o K)^T S_in -> Uob;
+        //          (Gcum o Q)^T S_in -> accQ (regs, for O) ----
+        // Thread map: row pair rp = th/64 (rows rp*2, rp*2+1), col pair cp = th%64
+        // (cols cp*2, cp*2+1); 16-row S tiles staged in Stile, 2 cols per float2 read.
+        {
+            const float * Sbuf = (c == 0 ? s_in0 : s_out);
+            const int rp = th / 64, cp = th % 64;
+            const int r0 = rp * 2;
+            float accA[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
+            accQ[0][0] = accQ[0][1] = accQ[1][0] = accQ[1][1] = 0.0f;
+            const float4 * S4g = reinterpret_cast<const float4 *>(Sbuf);
+            const float4 * Kn4 = K4;
+            const float4 * Gc4 = G4;
+            #pragma unroll
+            for (int t16 = 0; t16 < S_v/16; t16++) {
+                const int i0 = t16 * 16;
+                {
+                    const int scol = th / 4, si4 = th % 4;
+                    const float4 sv = S4g[scol*(S_v/4) + i0/4 + si4];
+                    #pragma unroll
+                    for (int jj = 0; jj < 4; jj++)
+                        Stile[(si4*4 + jj)*ST_S + scol] = (&sv.x)[jj];
+                }
+                __syncthreads();
+                #pragma unroll
+                for (int it = 0; it < 4; it++) {
+                    float4 kv4[2], qv4[2], gv4[2];
+                    #pragma unroll
+                    for (int r = 0; r < 2; r++) {
+                        kv4[r] = Kn4[(r0 + r)*(KN_S/4) + i0/4 + it];   // Kq' = (Gcum o k) / r
+                        qv4[r] = Q4[(int64_t)(t0 + r0 + r) * (sq2/4) + i0/4 + it];
+                        gv4[r] = Gc4[(r0 + r)*(GC_S/4) + i0/4 + it];   // Gcum' = Gcum / r
+                    }
+                    // A0 / accQ use the true (Gcum o k) and (Gcum o q): reapply r[d] per dim
+                    const float4 rr4 = *reinterpret_cast<const float4 *>(rvec + i0/4 + it);
+                    #pragma unroll
+                    for (int jj = 0; jj < 4; jj++) {
+                        const int il = it*4 + jj;
+                        const float rr = (&rr4.x)[jj];
+                        const float2 s2 = reinterpret_cast<const float2 *>(Stile)[il*(ST_S/2) + cp];
+                        #pragma unroll
+                        for (int r = 0; r < 2; r++) {
+                            const float * kp = reinterpret_cast<const float *>(&kv4[r]);
+                            const float * qp = reinterpret_cast<const float *>(&qv4[r]);
+                            const float * gp = reinterpret_cast<const float *>(&gv4[r]);
+                            accA[r][0] += (rr * kp[jj]) * s2.x;
+                            accA[r][1] += (rr * kp[jj]) * s2.y;
+                            accQ[r][0] += (rr * gp[jj] * qp[jj]) * s2.x;
+                            accQ[r][1] += (rr * gp[jj] * qp[jj]) * s2.y;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+            #pragma unroll
+            for (int r = 0; r < 2; r++) {
+                Uob[(r0 + r)*UO_S + cp*2 + 0] = accA[r][0];
+                Uob[(r0 + r)*UO_S + cp*2 + 1] = accA[r][1];
+            }
+        }
+        __syncthreads();
+
+        // ---- P4: accU[t] = sum_s T[t][s] V[s] (regs; beta_t applied at the M1 write;
+        //      P5.5/P9 need the unscaled T@V) ----
+        const int gr = th / 128, gc = th % 128;
+        float accU[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        #pragma unroll
+        for (int s = 0; s < C; s++) {
+            const float vv = v_h[(int64_t)(t0 + s) * sv2 + gc];
+            #pragma unroll
+            for (int r = 0; r < 4; r++)
+                accU[r] += Tsm[(gr*4 + r)*T_S + s] * vv;
+        }
+        // ---- P5: Ws0[t] = beta_t (T @ A0); M1 = beta_t (T@V - T@A0) -> Uob ----
+        float accW[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        #pragma unroll
+        for (int s = 0; s < C; s++) {
+            const float a0 = Uob[s*UO_S + gc];
+            #pragma unroll
+            for (int r = 0; r < 4; r++)
+                accW[r] += Tsm[(gr*4 + r)*T_S + s] * a0;
+        }
+        __syncthreads();  // A0 reads must finish before M1 overwrites Uob
+        #pragma unroll
+        for (int r = 0; r < 4; r++) {
+            const int t = gr*4 + r;
+            accW[r] *= bet[t];
+            Uob[t*UO_S + gc] = bet[t] * accU[r] - accW[r];   // M1 = beta_t (T@V - T@A0)
+        }
+        __syncthreads();
+
+        // ---- P5.5: a[t] = (T@A0)[t] - (T@V)[t] + V[t] (regs) ----
+        // sum_{s<t} T V = (T@V)[t] - T[t][t] V[t] = accU[r] - V[t]
+        float accA2[4];
+        #pragma unroll
+        for (int r = 0; r < 4; r++) {
+            const float vt = v_h[(int64_t)(t0 + gr*4 + r) * sv2 + gc];
+            accA2[r] = accW[r] * invbet[gr*4 + r] - accU[r] + vt;
+        }
+
+        // ---- P6: Mq2[t][s] = beta_s ((Gcum_t o Q_t) . p_s) -> Tsm (over T) ----
+        // 16 warps, one row each (C = 16); s <= t (diagonal included).
+        {
+            const int w = th / 32, lane = th % 32;
+            const int t = w;
+            if (lane <= t) {
+                    const float4 * qt4 = Q4 + (int64_t)(t0 + t) * (sq2/4);
+                    const float4 * kp4 = Kp4 + lane*(KN_S/4);
+                    const float4 * gt4 = G4 + t*(GC_S/4);
+                    float4 d4 = {0.0f, 0.0f, 0.0f, 0.0f};
+                    #pragma unroll
+                    for (int i4 = 0; i4 < S_v/4; i4++) {
+                        const float4 qt = qt4[i4], kp = kp4[i4];
+                        const float4 gt = gt4[i4];
+                        d4.x += (gt.x * qt.x) * kp.x;
+                        d4.y += (gt.y * qt.y) * kp.y;
+                        d4.z += (gt.z * qt.z) * kp.z;
+                        d4.w += (gt.w * qt.w) * kp.w;
+                    }
+                    Tsm[t*T_S + lane] = bet[lane] * (d4.x + d4.y + d4.z + d4.w);
+            }
+        }
+        __syncthreads();
+
+        // ---- P7: S_out[i][col] = Gcum_C[i] S_in[i][col] + r[i] (p'^T M1)[i][col] ----
+        // (Kp = p' = p o r from P1.5; Gcum_C = r^2, so the true
+        //  Gcum_C o (S_in + (k o Gcum_C^{-1})^T M1) collapses to this form.)
+        // Thread map: i = th%128 (conflict-free), 4-col groups cg = cb*4 + th/128.
+        {
+            const float * Sbuf = (c == 0 ? s_in0 : s_out);
+            const int cgb = th / 128, i = th % 128;
+            const float gC = gCvec[i];
+            const float rv = rvec[i];
+            #pragma unroll
+            for (int cb = 0; cb < 8; cb++) {
+                const int cg = cb*4 + cgb;
+                float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                #pragma unroll
+                for (int tl = 0; tl < C; tl++) {
+                    const float kt = Kp[tl*KN_S + i];
+                    #pragma unroll
+                    for (int r = 0; r < 4; r++)
+                        acc[r] = fmaf(kt, Uob[tl*UO_S + cg*4 + r], acc[r]);
+                }
+                #pragma unroll
+                for (int r = 0; r < 4; r++)
+                    s_out[(cg*4 + r)*S_v + i] = gC * Sbuf[(cg*4 + r)*S_v + i] + rv * acc[r];
+            }
+        }
+        __syncthreads();
+
+        // ---- P8: a -> Uob (over M1, no longer needed) ----
+        #pragma unroll
+        for (int r = 0; r < 4; r++)
+            Uob[(gr*4 + r)*UO_S + gc] = accA2[r];
+        __syncthreads();
+
+        // ---- P9: O[t][col] = accQ + sum_s Mq2[t][s] (V[s] - a[s]) -> dst ----
+        // Same 2x2 thread map as P3 (rp = th/64, cp = th%64).
+        {
+            const int rp = th / 64, cp = th % 64;
+            const int r0 = rp * 2;
+            float accO[2][2];
+            #pragma unroll
+            for (int r = 0; r < 2; r++) {
+                accO[r][0] = accQ[r][0];
+                accO[r][1] = accQ[r][1];
+            }
+            #pragma unroll
+            for (int s = 0; s < C; s++) {
+                const float2 vv = *reinterpret_cast<const float2 *>(v_h + (int64_t)(t0 + s) * sv2 + cp*2);
+                const float2 aa = *reinterpret_cast<const float2 *>(Uob + s*UO_S + cp*2);
+                #pragma unroll
+                for (int r = 0; r < 2; r++) {
+                    const float tv = Tsm[(r0 + r)*T_S + s];
+                    accO[r][0] += tv * (vv.x - aa.x);
+                    accO[r][1] += tv * (vv.y - aa.y);
+                }
+            }
+            #pragma unroll
+            for (int r = 0; r < 2; r++) {
+                dst_h[(int64_t)(t0 + r0 + r) * H * S_v + cp*2 + 0] = accO[r][0] * scale;
+                dst_h[(int64_t)(t0 + r0 + r) * H * S_v + cp*2 + 1] = accO[r][1] * scale;
+            }
+        }
+        __syncthreads();
+    }
+}
+
 template <typename T, bool KDA, bool keep_rs_t, bool replay = false>
 static void launch_gated_delta_net(
         const T *     q_d, const T *     k_d, const T *     v_d,
@@ -358,6 +1106,39 @@ static void launch_gated_delta_net(
         }
     }
     GGML_ASSERT(!prologue);
+    // Chunked parallel-scan for prefill (S_v = 128, keep_rs=false): the aligned
+    // prefix runs on the chunked kernel, any trailing tokens (< C) run sequentially
+    // on the state it leaves. F32 only, and not while a replay or prologue is in
+    // flight; falls through to the sequential kernel otherwise.
+    if constexpr (!keep_rs_t && !replay && std::is_same_v<T, float>) {
+        constexpr int C_chunk = KDA ? 16 : 32;
+        if (!prologue && S_v == 128 && n_tokens >= C_chunk) {
+            const int64_t n_full = n_tokens - (n_tokens % C_chunk);
+            dim3      grid_dims_c(H, n_seqs, 1);
+            dim3      block_dims_c(512, 1, 1);
+            if constexpr (KDA) {
+                ggml_cuda_kernel_launch(gated_delta_net_chunked_kda,
+                    ggml_cuda_kernel_launch_params(grid_dims_c, block_dims_c, gdn_chunked_kda_smem_bytes, stream),
+                    q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
+                    H, n_tokens, sq1, sq2, sq3, sv1, sv2, sv3,
+                    sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, (int64_t) 0);
+            } else {
+                ggml_cuda_kernel_launch(gated_delta_net_chunked_gdn,
+                    ggml_cuda_kernel_launch_params(grid_dims_c, block_dims_c, gdn_chunked_gdn_smem_bytes, stream),
+                    q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
+                    H, n_tokens, sq1, sq2, sq3, sv1, sv2, sv3,
+                    sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, (int64_t) 0);
+            }
+            if (n_full < n_tokens) {
+                ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, KDA, keep_rs_t, replay>, launch_params,
+                    q_d, k_d, v_d, g_d, b_d, state_d, dst_d, state_d, H,
+                    n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                    sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+            }
+            return;
+        }
+    }
+
     switch (S_v) {
         case 16:
             ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 16, KDA, keep_rs_t, replay>, launch_params,
