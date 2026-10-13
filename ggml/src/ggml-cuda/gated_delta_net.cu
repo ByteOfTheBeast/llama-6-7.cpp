@@ -452,41 +452,73 @@ gated_delta_net_chunked_gdn(const float * q,
         // beyond that, run the chunk with the exact sequential recurrence
         // (the same math as gated_delta_net_cuda, per-token gamma only).
         if (fabsf(*lchunk) > 160.0f) {
+            // Exact sequential recurrence for strongly decaying chunks.
+            // Layout: warp w owns V-dim cols 8w..8w+7, lane l owns the K-dim
+            // rows 4l..4l+3 of those cols (32 state regs). Both the kv dot
+            // (k.S) and the O dot (q.S) reduce over rows, and the rows are
+            // split across the 32 lanes, so each dot finishes with a full-warp
+            // shfl tree: no smem, no syncs inside the token loop.
             const float * Sbuf = (c == 0 ? s_in0 : s_out);
-            float * kvs = Stile;                     // [4][128] per-column partials
-            const int col = th % 128, seg = th / 128; // 4 threads per state column
-            const int i0 = seg * 32;
-            float Ss[32];
+            const int w = th / 32, lane = th % 32;
+            const int c0 = 8 * w;              // first V-dim col of this warp
+            const int i0 = 4 * lane;           // first K-dim row of this lane
+            float Ss[4][8];                    // Ss[r][d] = S[i0+r][c0+d]
             #pragma unroll
-            for (int j = 0; j < 32; j++)
-                Ss[j] = Sbuf[col*S_v + i0 + j];
+            for (int d = 0; d < 8; d++)
+                #pragma unroll
+                for (int r = 0; r < 4; r++)
+                    Ss[r][d] = Sbuf[(c0 + d)*S_v + i0 + r];
             for (int tt = t0; tt < t0 + C; tt++) {
                 const float gv = expf(g_h[(int64_t)tt * sb2]);
                 const float bv = b_h[(int64_t)tt * sb2];
                 const float * kt = k_h + (int64_t)tt * sq2;
                 const float * qt = q_h + (int64_t)tt * sq2;
-                float kvp = 0.0f, atp = 0.0f;
+                const float * vt = v_h + (int64_t)tt * sv2;
+                float kv[8];
                 #pragma unroll
-                for (int j = 0; j < 32; j++)
-                    kvp = fmaf(kt[i0 + j], Ss[j], kvp);
-                kvs[col + seg*S_v] = kvp;
-                __syncthreads();
-                const float kv = kvs[col] + kvs[col + S_v] + kvs[col + 2*S_v] + kvs[col + 3*S_v];
-                const float delta = (v_h[(int64_t)tt * sv2 + col] - gv * kv) * bv;
-                #pragma unroll
-                for (int j = 0; j < 32; j++) {
-                    Ss[j] = gv * Ss[j] + kt[i0 + j] * delta;
-                    atp = fmaf(qt[i0 + j], Ss[j], atp);
+                for (int d = 0; d < 8; d++) {
+                    float x = 0.0f;
+                    #pragma unroll
+                    for (int r = 0; r < 4; r++)
+                        x = fmaf(kt[i0 + r], Ss[r][d], x);
+                    x += __shfl_xor_sync(0xffffffffu, x, 1);
+                    x += __shfl_xor_sync(0xffffffffu, x, 2);
+                    x += __shfl_xor_sync(0xffffffffu, x, 4);
+                    x += __shfl_xor_sync(0xffffffffu, x, 8);
+                    x += __shfl_xor_sync(0xffffffffu, x, 16);
+                    kv[d] = x;
                 }
-                kvs[col + seg*S_v] = atp;
-                __syncthreads();
-                dst_h[(int64_t)tt * H * S_v + col] =
-                    (kvs[col] + kvs[col + S_v] + kvs[col + 2*S_v] + kvs[col + 3*S_v]) * scale;
+                float del[8];
+                #pragma unroll
+                for (int d = 0; d < 8; d++)
+                    del[d] = (vt[c0 + d] - gv * kv[d]) * bv;
+                #pragma unroll
+                for (int r = 0; r < 4; r++)
+                    #pragma unroll
+                    for (int d = 0; d < 8; d++)
+                        Ss[r][d] = gv * Ss[r][d] + kt[i0 + r] * del[d];
+                float Oo[8];
+                #pragma unroll
+                for (int d = 0; d < 8; d++) {
+                    float x = 0.0f;
+                    #pragma unroll
+                    for (int r = 0; r < 4; r++)
+                        x = fmaf(qt[i0 + r], Ss[r][d], x);
+                    x += __shfl_xor_sync(0xffffffffu, x, 1);
+                    x += __shfl_xor_sync(0xffffffffu, x, 2);
+                    x += __shfl_xor_sync(0xffffffffu, x, 4);
+                    x += __shfl_xor_sync(0xffffffffu, x, 8);
+                    x += __shfl_xor_sync(0xffffffffu, x, 16);
+                    Oo[d] = x;
+                }
+                if (lane < 8)
+                    dst_h[(int64_t)tt * H * S_v + c0 + lane] = Oo[lane] * scale;
             }
             #pragma unroll
-            for (int j = 0; j < 32; j++)
-                s_out[col*S_v + i0 + j] = Ss[j];
-            __syncthreads();
+            for (int d = 0; d < 8; d++)
+                #pragma unroll
+                for (int r = 0; r < 4; r++)
+                    s_out[(c0 + d)*S_v + i0 + r] = Ss[r][d];
             continue;
         }
         // balanced rescale (see comment above): r = exp(L_c/2), gam = gamma/r, invgam = r/gamma
