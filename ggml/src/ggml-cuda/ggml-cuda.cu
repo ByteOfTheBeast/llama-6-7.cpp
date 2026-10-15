@@ -2436,6 +2436,39 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
             return false;
 #else
             CUDA_CHECK(cudaMemcpyPeerAsync(dst->data, dst_physical, src->data, src_physical, ggml_nbytes(dst), cuda_ctx_src->stream()));
+
+            // DEBUG: GGML_CUDA_CPY_VERIFY=1 -- log cross-backend P2P copies and
+            // verify the data actually landed (peer copies enqueued on the
+            // sender's stream silently transfer nothing on some platforms).
+            if (std::getenv("GGML_CUDA_CPY_VERIFY")) {
+                static uint64_t n_cpy = 0;
+                static uint64_t n_cpy_corrupt = 0;
+                const uint64_t i_cpy = n_cpy++;
+                cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+                (void) cudaStreamGetCaptureInfo(cuda_ctx_src->stream(), &cap);
+                if (i_cpy < 256 && cap == cudaStreamCaptureStatusNone) {
+                    CUDA_CHECK(cudaStreamSynchronize(cuda_ctx_src->stream()));
+                    CUDA_CHECK(cudaStreamSynchronize(cuda_ctx_dst->stream()));
+                    const size_t n = std::min<size_t>(4096, ggml_nbytes(dst));
+                    std::vector<unsigned char> s(n), d(n);
+                    ggml_cuda_set_device(cuda_ctx_src->device);
+                    CUDA_CHECK(cudaMemcpy(s.data(), src->data, n, cudaMemcpyDeviceToHost));
+                    ggml_cuda_set_device(cuda_ctx_dst->device);
+                    CUDA_CHECK(cudaMemcpy(d.data(), dst->data, n, cudaMemcpyDeviceToHost));
+                    bool same = true;
+                    for (size_t k = 0; k < n; ++k) {
+                        if (s[k] != d[k]) {
+                            same = false;
+                            break;
+                        }
+                    }
+                    if (!same) { ++n_cpy_corrupt; }
+                    fprintf(stderr, "[cpy_verify] #%llu %d->%d %zu bytes %s (total=%llu corrupt=%llu)\n",
+                            (unsigned long long) i_cpy, cuda_ctx_src->device, cuda_ctx_dst->device,
+                            ggml_nbytes(dst), same ? "OK" : "CORRUPT",
+                            (unsigned long long) n_cpy, (unsigned long long) n_cpy_corrupt);
+                }
+            }
 #endif // GGML_CUDA_NO_PEER_COPY
         }
 
@@ -2889,6 +2922,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         // the chunks were launched during capture, otherwise launch them here
         for (cudaGraphExec_t instance : graph->instances) {
             CUDA_CHECK(cudaGraphLaunch(instance, cuda_ctx->stream()));
+        }
+        if (std::getenv("GGML_CUDA_AR_STREAM_DBG")) {
+            static uint64_t n_launch = 0;
+            fprintf(stderr, "[graph_launch] #%llu dev=%d launch_stream=%p curr_stream_no=%d\n",
+                    (unsigned long long) n_launch++, cuda_ctx->device,
+                    (void *) cuda_ctx->stream(), (int) cuda_ctx->curr_stream_no);
         }
 #else
         GGML_UNUSED(graph_key);
