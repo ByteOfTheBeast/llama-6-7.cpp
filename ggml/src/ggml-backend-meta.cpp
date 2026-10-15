@@ -2468,6 +2468,45 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                     ggml_cgraph * cgraph_ij = bcj.cgraphs[i].cgraph_main;
                     nodes.push_back(cgraph_ij->nodes[cgraph_ij->n_nodes-1]);
                 }
+
+                // DEBUG: GGML_META_AR_DUMP=<prefix> dumps the pre-AR tensors of
+                // AR #GGML_META_AR_DUMP_IDX (default 128) from every backend.
+                if (const char * dump_prefix = std::getenv("GGML_META_AR_DUMP")) {
+                    static uint64_t n_ar_dump = 0;
+                    uint64_t want = 128;
+                    if (const char * s = std::getenv("GGML_META_AR_DUMP_IDX")) {
+                        want = std::strtoull(s, nullptr, 10);
+                    }
+                    if (n_ar_dump >= want && n_ar_dump < want + 1500) {
+                        {
+                            ggml_tensor * tn = nodes[0];
+                            fprintf(stderr, "[meta_ar_dump] #%llu %s ne=%lld\n",
+                                    (unsigned long long) n_ar_dump,
+                                    tn->name ? tn->name : "?",
+                                    (long long) ggml_nelements(tn));
+                        }
+                        for (size_t j = 0; j < n_backends; j++) {
+                            auto & bcj = backend_ctx->backend_configs[j];
+                            // buffer get_tensor copies on the per-thread stream, which is
+                            // NOT ordered with the compute stream -- sync first or the
+                            // dump captures a mid-write state
+                            ggml_backend_synchronize(bcj.backend);
+                            ggml_tensor * t = nodes[j];
+                            std::vector<char> buf(ggml_nbytes(t));
+                            ggml_backend_tensor_get(t, buf.data(), 0, ggml_nbytes(t));
+                            char path[4096];
+                            std::snprintf(path, sizeof(path), "%s_%llu_%llu.bin",
+                                           dump_prefix, (unsigned long long) n_ar_dump, (unsigned long long) j);
+                            std::FILE * f = std::fopen(path, "wb");
+                            if (f) {
+                                std::fwrite(buf.data(), 1, buf.size(), f);
+                                std::fclose(f);
+                            }
+                        }
+                    }
+                    n_ar_dump++;
+                }
+
                 backend_allreduce_success = backend_ctx->comm_allreduce(backend_ctx->comm_ctx, nodes.data());
             }
 
@@ -2476,6 +2515,35 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 if (status != GGML_STATUS_SUCCESS) {
                     return status;
                 }
+            }
+
+            // DEBUG: GGML_META_AR_POST_DUMP=<prefix> dumps the post-AR tensors
+            // of AR #GGML_META_AR_DUMP_IDX .. +300 from every backend.
+            if (const char * dump_prefix = std::getenv("GGML_META_AR_POST_DUMP")) {
+                static uint64_t n_ar_post_dump = 0;
+                uint64_t want = 0;
+                if (const char * s = std::getenv("GGML_META_AR_DUMP_IDX")) {
+                    want = std::strtoull(s, nullptr, 10);
+                }
+                if (n_ar_post_dump >= want && n_ar_post_dump < want + 1500) {
+                    for (size_t j = 0; j < n_backends; j++) {
+                        auto & bcj = backend_ctx->backend_configs[j];
+                        ggml_backend_synchronize(bcj.backend);
+                        ggml_cgraph * cgraph_ij = bcj.cgraphs[i].cgraph_main;
+                        ggml_tensor * t = cgraph_ij->nodes[cgraph_ij->n_nodes - 1];
+                        std::vector<char> buf(ggml_nbytes(t));
+                        ggml_backend_tensor_get(t, buf.data(), 0, ggml_nbytes(t));
+                        char path[4096];
+                        std::snprintf(path, sizeof(path), "%s_post_%llu_%llu.bin",
+                                       dump_prefix, (unsigned long long) n_ar_post_dump, (unsigned long long) j);
+                        std::FILE * f = std::fopen(path, "wb");
+                        if (f) {
+                            std::fwrite(buf.data(), 1, buf.size(), f);
+                            std::fclose(f);
+                        }
+                    }
+                }
+                n_ar_post_dump++;
             }
         }
     }
