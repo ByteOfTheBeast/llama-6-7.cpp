@@ -300,4 +300,45 @@ struct ggml_backend_cuda_context {
     ggml_cuda_pool & pool() {
         return pool(device);
     }
+
+    // A GET_ROWS whose execution was deferred so it can be folded into its consumer.  Set up here
+    // for gated_delta_net; the concat path reuses the same two fields.
+    // Cleared at the top of every graph computation because it holds tensor pointers.
+    const ggml_tensor * gdn_gather_node  = nullptr;  // the deferred GET_ROWS node
+    const ggml_tensor * gdn_gather_owner = nullptr;  // the node consuming it (GATED_DELTA_NET or CONCAT)
+
+    // The row indices are saved at the position the GET_ROWS occupied.  Deferring execution lets
+    // galloc reuse the input tensor's addresses for something else in the meantime (which really
+    // happens with the small per-slot compute buffers), so reading them at the consumer would be
+    // corrupt.
+    int32_t *           gdn_rows_scratch   = nullptr;
+    size_t              gdn_rows_scratch_n = 0;
+    // The tensor the snapshot came from; an identical one is not saved again.  Every SSM layer uses
+    // the same index tensor, so once per graph is enough.  Cleared per graph computation.
+    const ggml_tensor * gdn_rows_src       = nullptr;
+
+    // A SIGMOID whose execution was deferred so it can be folded into the gdn that consumes it.
+    // Set at the sigmoid node (which is then skipped), consumed at the gdn node.
+    const ggml_tensor * gdn_beta_node  = nullptr;  // the deferred SIGMOID node
+    const ggml_tensor * gdn_beta_owner = nullptr;  // the GATED_DELTA_NET node consuming it
+
+    // Release the deferred GET_ROWS record once its consumer has taken it.  The beta record is
+    // left alone: it is consumed separately at the gdn, and clearing both here used to drop a
+    // deferred sigmoid without ever folding it in.
+    void gdn_gather_clear_gather() {
+        gdn_gather_node  = nullptr;
+        gdn_gather_owner = nullptr;
+    }
+
+    // Drop every deferral record at the start of a graph computation.  They hold tensor pointers,
+    // which are not valid across computations.
+    void gdn_gather_reset_graph() {
+        gdn_gather_clear_gather();
+        gdn_beta_node  = nullptr;
+        gdn_beta_owner = nullptr;
+        if (gdn_rows_src != nullptr) {
+            // the snapshot belongs to a tensor of the previous computation
+            gdn_rows_src = nullptr;
+        }
+    }
 };

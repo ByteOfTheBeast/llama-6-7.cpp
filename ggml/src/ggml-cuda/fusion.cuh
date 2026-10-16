@@ -26,8 +26,14 @@ bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
 // whether a mat-vec node can use the fused MMVQ path
 bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor);
 
+// Returned by ggml_cuda_try_fuse when the node has been executed folded into a later one: it is
+// done, and has no group of skipped nodes to account for.
+#define GGML_CUDA_FUSE_DEFERRED (-1)
+
 // try and fuse nodes starting at node i and return the number of nodes to skip
-int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
+// allow_defer permits deferring a node's execution into a later one; it must be off whenever
+// concurrent streams are in use, because reordering across streams is unsafe
+int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i, bool allow_defer);
 
 // add alloc deps for the fusions that need their inputs to stay alive (called from graph_optimize)
 void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);

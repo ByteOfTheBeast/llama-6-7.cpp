@@ -2701,6 +2701,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     const bool integrated            = ggml_cuda_info().devices[cuda_ctx->device].integrated;
 
     ggml_cuda_stream_context & stream_ctx = cuda_ctx->stream_context();
+    // Only defer node execution when concurrent streams are not in use: reordering across streams
+    // is unsafe.  The record is cleared per graph computation.
+    const bool                   allow_defer = stream_ctx.concurrent_events.empty();
+    cuda_ctx->gdn_gather_reset_graph();
     bool                         is_concurrent_event_active = false;
     ggml_cuda_concurrent_event * concurrent_event           = nullptr;
     bool                         should_launch_concurrent_events = false;
@@ -2852,7 +2856,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 ggml_cuda_internal_async_join(*cuda_ctx, node);
 
-                int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i, allow_defer);
+
+                // a node folded into a later one has been executed here, and has no group to join
+                if (nodes_to_skip == GGML_CUDA_FUSE_DEFERRED) {
+                    continue;
+                }
 
                 // only the first node of a fused group can join
                 for (int j = i + 1; j <= i + nodes_to_skip; ++j) {
