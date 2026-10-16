@@ -8,6 +8,12 @@
 // Opaque pipeline context -- owns all pinned buffers, streams, and events.
 struct ggml_cuda_ar_pipeline;
 
+// Returns true once P2P transfers work between the two devices, in both
+// directions.  Pairs are functionally tested before any peer-access enable
+// call (GP100/PIX quirk: the enable call can silently break the pair's P2P);
+// only pairs that do not work implicitly are enabled and re-tested.
+bool ggml_cuda_ar_p2p_pair_ensure(int dev_a, int dev_b);
+
 // Allocate a pipeline for n_devices GPUs.
 // devices[] holds the GPU device IDs in rank order.
 // Returns nullptr on allocation failure.
