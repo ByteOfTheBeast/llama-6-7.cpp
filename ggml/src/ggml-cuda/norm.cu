@@ -144,9 +144,33 @@ static __global__ void rms_norm_f32(const float * x,
 
             float tmp = 0.0f; // partial sum for thread in warp
 
-            for (int col = tid; col < ncols; col += block_size) {
-                const float xi = xc[col];
-                tmp += xi * xi;
+            // x is read twice (once for the sum of squares, once for the scaling).
+            // For a single row the grid is 1 block, so this kernel runs on one SM and is limited by
+            // the bytes it moves through it; on a Tesla P100 the 5120-wide norms of a decode step
+            // cost ~9.8 us each, 65 times per token.  When the row fits in max_cache values per
+            // thread, keep it in registers instead and drop the second read.
+            // The <256> instantiation serves the narrow (128-wide) q/k norms, and adding the
+            // branch to the narrow kernel COST ~6% there (upstream measurement), so gate it at
+            // compile time.  max_cache is 5 here (not the upstream 4) so the 5120-wide input
+            // norm of this model is covered.
+            constexpr int  max_cache = 5;
+            constexpr bool do_cache  = block_size >= 1024;
+            const bool cached = do_cache && ncols > block_size && ncols <= max_cache*block_size;
+            float xv[max_cache];
+
+            if (cached) {
+#pragma unroll
+                for (int k = 0; k < max_cache; ++k) {
+                    const int col  = tid + k*block_size;
+                    const float xi = col < ncols ? xc[col] : 0.0f;
+                    xv[k] = xi;
+                    tmp  += xi * xi;
+                }
+            } else {
+                for (int col = tid; col < ncols; col += block_size) {
+                    const float xi = xc[col];
+                    tmp += xi * xi;
+                }
             }
 
             // sum up partial sums
@@ -155,18 +179,32 @@ static __global__ void rms_norm_f32(const float * x,
             const float mean = tmp / ncols;
             const float scale = rsqrtf(mean + eps);
 
-            for (int col = tid; col < ncols; col += block_size) {
+            auto store = [&](const int col, const float xi) {
                 if constexpr (do_multiply && do_add) {
                     const int mul_col = fastmodulo(col, mul_ncols_packed);
                     const int add_col = fastmodulo(col, add_ncols_packed);
-                    dstc[col]         = scale * xc[col] * mulc[mul_col] + addc[add_col];
+                    dstc[col]         = scale * xi * mulc[mul_col] + addc[add_col];
                 } else if constexpr (do_multiply) {
                     const int mul_col = fastmodulo(col, mul_ncols_packed);
-                    dstc[col]         = scale * xc[col] * mulc[mul_col];
+                    dstc[col]         = scale * xi * mulc[mul_col];
                 } else if constexpr (do_scale) {
-                    dstc[col] = scale_out * (scale * xc[col]);
+                    dstc[col] = scale_out * (scale * xi);
                 } else {
-                    dstc[col] = scale * xc[col];
+                    dstc[col] = scale * xi;
+                }
+            };
+
+            if (cached) {
+#pragma unroll
+                for (int k = 0; k < max_cache; ++k) {
+                    const int col = tid + k*block_size;
+                    if (col < ncols) {
+                        store(col, xv[k]);
+                    }
+                }
+            } else {
+                for (int col = tid; col < ncols; col += block_size) {
+                    store(col, xc[col]);
                 }
             }
 
