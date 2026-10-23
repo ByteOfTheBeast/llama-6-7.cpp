@@ -268,13 +268,15 @@ static const char * cu_get_error_str(CUresult err) {
 #define FP16_AVAILABLE
 #endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA) || __CUDA_ARCH__ >= GGML_CUDA_CC_PASCAL
 
-// sm_60 (P100) is carved out like sm_61 (P4): its fp16 path does noisy
-// math in this codebase (upstream ggml-org/llama.cpp#25593 -- KLD ~2300x
-// tighter with the fp32 fallback, ~0 speed cost), so quality-sensitive
-// math runs in fp32 there.
-#if defined(FP16_AVAILABLE) && __CUDA_ARCH__ != 610 && __CUDA_ARCH__ != 600
+// sm_61 (P4) stays carved out like upstream: its fp16 path is slow there.
+// sm_60 (P100) was carved out the same way (upstream ggml-org/llama.cpp#25593
+// measured the default fp16 cuBLAS algorithm as noisy there). It is back in,
+// because ggml_cuda_cublas_algo() pins GP100 to the blocked-accumulation
+// ALGO6 family, which measured 10x closer to the fp32 reference than the
+// default that caused the carve-out (P100 set 51).
+#if defined(FP16_AVAILABLE) && __CUDA_ARCH__ != 610
 #define FAST_FP16_AVAILABLE
-#endif // defined(FP16_AVAILABLE) && __CUDA_ARCH__ != 610 && __CUDA_ARCH__ != 600
+#endif // defined(FP16_AVAILABLE) && __CUDA_ARCH__ != 610
 
 #if defined(GGML_USE_HIP) && defined(CDNA) && !defined(GGML_HIP_NO_MMQ_MFMA)
 #define AMD_MFMA_AVAILABLE
@@ -317,13 +319,13 @@ static bool fp16_available(const int cc) {
 static bool fast_fp16_available(const int cc) {
     return GGML_CUDA_CC_IS_AMD(cc) ||
         (GGML_CUDA_CC_IS_NVIDIA(cc) && fp16_available(cc) &&
-         ggml_cuda_highest_compiled_arch(cc) != 610 && ggml_cuda_highest_compiled_arch(cc) != 600) ||
+         ggml_cuda_highest_compiled_arch(cc) != 610) ||
         (GGML_CUDA_CC_IS_MTHREADS(cc) && fp16_available(cc));
 }
 
 // To be used for feature selection of external libraries, e.g. cuBLAS.
 static bool fast_fp16_hardware_available(const int cc) {
-    return (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_PASCAL && cc != 610 && cc != 600) ||
+    return (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_PASCAL && cc != 610) ||
            GGML_CUDA_CC_IS_AMD(cc) ||
            (GGML_CUDA_CC_IS_MTHREADS(cc) && cc >= GGML_CUDA_CC_QY2);
 }
