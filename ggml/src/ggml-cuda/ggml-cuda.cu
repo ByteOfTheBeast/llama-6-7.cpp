@@ -3739,6 +3739,74 @@ static bool ggml_cuda_defer_beta_sigmoid(ggml_backend_cuda_context * cuda_ctx, g
     return false;
 }
 
+// If ops[0..n) appear in this order (skipping views / no-ops / non-compute nodes), record their
+// positions in idxs and return true
+static bool ggml_cuda_collect_ops(ggml_cgraph * cgraph, int i, const ggml_op * ops, int n, int * idxs) {
+    int k = 0;
+    for (int j = i; j < cgraph->n_nodes && k < n; ++j) {
+        ggml_tensor * node = cgraph->nodes[j];
+        if (ggml_cuda_is_view_or_noop(node) || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            continue;
+        }
+        if (node->op != ops[k]) {
+            return false;
+        }
+        idxs[k++] = j;
+    }
+    return k == n;
+}
+
+// Can the residual add be folded into rms_norm's prologue?
+// The kernel maps one row to one block and consumes the sum within that block, so the only
+// requirements are: rms_norm's input is exactly the preceding ADD, there is no broadcasting,
+// and all three tensors are contiguous.  The ADD's output is still written because the next
+// layer reads it as its residual (the caller lists it in outputs).
+static bool ggml_cuda_should_fuse_pre_add_rms_norm(const ggml_tensor * add, const ggml_tensor * rms_norm) {
+    if (add->op != GGML_OP_ADD || rms_norm->op != GGML_OP_RMS_NORM) {
+        return false;
+    }
+    if (rms_norm->src[0] != add) {
+        return false;
+    }
+    if (add->type != GGML_TYPE_F32 || !add->src[0] || !add->src[1] ||
+        add->src[0]->type != GGML_TYPE_F32 || add->src[1]->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!ggml_are_same_shape(add, add->src[0]) || !ggml_are_same_shape(add, add->src[1])) {
+        return false;
+    }
+    if (!ggml_is_contiguous(add) || !ggml_is_contiguous(add->src[0]) || !ggml_is_contiguous(add->src[1])) {
+        return false;
+    }
+    return true;
+}
+
+// The same conditions upstream's {RMS_NORM, MUL} fusion checks, factored out so they also work
+// when the node indices are not consecutive
+static bool ggml_cuda_should_fuse_rms_norm_mul(const ggml_tensor * rms_norm, const ggml_tensor * mul) {
+    if (rms_norm->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL) {
+        return false;
+    }
+    if (rms_norm->src[0]->type != GGML_TYPE_F32 || rms_norm->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (mul->src[0] != rms_norm && mul->src[1] != rms_norm) {
+        return false;
+    }
+    if (mul->src[0]->type != GGML_TYPE_F32 || mul->src[1]->type != GGML_TYPE_F32 ||
+        mul->type != GGML_TYPE_F32) {
+        return false;
+    }
+    // Broadcasting is not handled when rms_norm is the B operand
+    if (rms_norm == mul->src[1] && !ggml_are_same_shape(mul->src[0], rms_norm)) {
+        return false;
+    }
+    if (!ggml_is_contiguous_rows(mul->src[0]) || !ggml_is_contiguous_rows(mul->src[1])) {
+        return false;
+    }
+    return true;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i,
                               bool allow_defer) {
@@ -4041,6 +4109,57 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         if (types_ok && shape_ok && dim_ok && contig_ok && x_in_add == x) {
             ggml_cuda_op_snake_fused(*cuda_ctx, x, a, inv_b, add);
             return 4;
+        }
+    }
+
+    // Fuse ADD -> RMS_NORM -> MUL (residual add folded into the norm's prologue) and
+    // ADD -> UNARY -> MUL (the gated-delta-net gate preprocessing,
+    // softplus(x + dt_bias) * ssm_a) into one launch each.  Every destination is still
+    // written, so no node is eliminated and the output is bit-identical (the fused kernels
+    // perform the same float ops in the same order as the separate launches).
+    //
+    // The memory-range check is required: both fused kernels write the ADD's dst while their
+    // prologue reads the ADD's inputs in the same invocation, and ggml-alloc may carve a fused
+    // dst out of a just-freed ADD-input block, which produced nondeterministic decode output on
+    // Tesla P100.  With the check, an unsafe layout simply falls back to the unfused path.
+    if (node->op == GGML_OP_ADD) {
+        static const ggml_op pre_add_ops[3] = { GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL };
+        static const ggml_op aum_ops[3]     = { GGML_OP_ADD, GGML_OP_UNARY,      GGML_OP_MUL };
+        int idxs[3];
+        if (ggml_cuda_collect_ops(cgraph, i, pre_add_ops, 3, idxs)) {
+            static bool disable_pre_add = getenv("GGML_CUDA_DISABLE_FUSE_PRE_ADD") != nullptr &&
+                                          std::atoi(getenv("GGML_CUDA_DISABLE_FUSE_PRE_ADD"));
+            if (!disable_pre_add) {
+                ggml_tensor * add = cgraph->nodes[idxs[0]];
+                ggml_tensor * rms = cgraph->nodes[idxs[1]];
+                ggml_tensor * mul = cgraph->nodes[idxs[2]];
+                // The ADD output is the next layer's residual and the MUL output is the final
+                // result; neither is eliminated, so both are listed in outputs
+                const int outs[2] = { idxs[0], idxs[2] };
+                if (ggml_can_fuse_subgraph_ext(cgraph, idxs, 3, pre_add_ops, outs, 2) &&
+                    ggml_cuda_should_fuse_pre_add_rms_norm(add, rms) &&
+                    ggml_cuda_should_fuse_rms_norm_mul(rms, mul) &&
+                    ggml_cuda_check_fusion_memory_ranges(cgraph, idxs[0], 3, outs, 2)) {
+                    ggml_cuda_op_rms_norm_fused_pre_add(*cuda_ctx, add, rms, mul);
+                    return idxs[2] - i;
+                }
+            }
+        }
+        if (ggml_cuda_collect_ops(cgraph, i, aum_ops, 3, idxs)) {
+            static bool disable_aum = getenv("GGML_CUDA_DISABLE_FUSE_ADD_UNARY_MUL") != nullptr &&
+                                      std::atoi(getenv("GGML_CUDA_DISABLE_FUSE_ADD_UNARY_MUL"));
+            if (!disable_aum) {
+                // All three destinations are written, so nothing is eliminated: list them all
+                // in outputs
+                const int outs[3] = { idxs[0], idxs[1], idxs[2] };
+                if (ggml_can_fuse_subgraph_ext(cgraph, idxs, 3, aum_ops, outs, 3) &&
+                    ggml_cuda_check_fusion_memory_ranges(cgraph, idxs[0], 3, outs, 3) &&
+                    ggml_cuda_op_fused_add_unary_mul(*cuda_ctx, cgraph->nodes[idxs[0]],
+                                                     cgraph->nodes[idxs[1]],
+                                                     cgraph->nodes[idxs[2]])) {
+                    return idxs[2] - i;
+                }
+            }
         }
     }
 
