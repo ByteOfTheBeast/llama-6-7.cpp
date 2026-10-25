@@ -532,15 +532,15 @@ static ggml_cuda_device_info ggml_cuda_init() {
 
     if (ggml_cuda_p2p_enabled()) {
         for (int id = 0; id < info.physical_device_count; ++id) {
-            for (int id_other = id + 1; id_other < info.physical_device_count; ++id_other) {
-                int can_ab = 0, can_ba = 0;
-                CUDA_CHECK(cudaDeviceCanAccessPeer(&can_ab, id, id_other));
-                CUDA_CHECK(cudaDeviceCanAccessPeer(&can_ba, id_other, id));
-                if (can_ab || can_ba) {
-                    // Test-before-enable: a plain EnablePeerAccess here can
-                    // silently break the pair's P2P on GP100/PIX systems
-                    // (see ggml_cuda_ar_p2p_pair_ensure in allreduce.cu).
-                    ggml_cuda_ar_p2p_pair_ensure(id, id_other);
+            CUDA_CHECK(cudaSetDevice(id));
+            for (int id_other = 0; id_other < info.physical_device_count; ++id_other) {
+                if (id == id_other) {
+                    continue;
+                }
+                int can_access_peer;
+                CUDA_CHECK(cudaDeviceCanAccessPeer(&can_access_peer, id, id_other));
+                if (can_access_peer) {
+                    CUDA_CHECK(cudaDeviceEnablePeerAccess(id_other, 0));
                 }
             }
         }
@@ -1640,7 +1640,7 @@ static bool ggml_backend_cuda_comm_allreduce_internal(
     GGML_ASSERT(comm_ctx->ar_pipeline != nullptr);
 
     const size_t n_backends = comm_ctx->backends.size();
-    GGML_ASSERT(n_backends >= 2);
+    GGML_ASSERT(n_backends == 2);
     GGML_ASSERT(tensors[0] != nullptr);
 
     const int64_t   ne   = ggml_nelements(tensors[0]);
@@ -1729,10 +1729,8 @@ static void ggml_backend_cuda_comm_init_internal(ggml_backend_cuda_comm_context 
 
     // Clear sticky CUDA error from the failed init.
     (void) cudaGetLastError();
-    GGML_LOG_WARN("internal AllReduce init failed (needs 2..%d devices; "
-                  "more than 2 requires P2P on every pair); "
-                  "falling back to meta-backend butterfly\n",
-                  GGML_CUDA_MAX_DEVICES);
+    GGML_LOG_WARN("internal AllReduce init failed (n_devices != 2?); "
+                  "falling back to meta-backend butterfly\n");
     ggml_backend_cuda_comm_init_none(ret);
 }
 
@@ -2438,39 +2436,6 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
             return false;
 #else
             CUDA_CHECK(cudaMemcpyPeerAsync(dst->data, dst_physical, src->data, src_physical, ggml_nbytes(dst), cuda_ctx_src->stream()));
-
-            // DEBUG: GGML_CUDA_CPY_VERIFY=1 -- log cross-backend P2P copies and
-            // verify the data actually landed (peer copies enqueued on the
-            // sender's stream silently transfer nothing on some platforms).
-            if (std::getenv("GGML_CUDA_CPY_VERIFY")) {
-                static uint64_t n_cpy = 0;
-                static uint64_t n_cpy_corrupt = 0;
-                const uint64_t i_cpy = n_cpy++;
-                cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-                (void) cudaStreamGetCaptureInfo(cuda_ctx_src->stream(), &cap);
-                if (i_cpy < 256 && cap == cudaStreamCaptureStatusNone) {
-                    CUDA_CHECK(cudaStreamSynchronize(cuda_ctx_src->stream()));
-                    CUDA_CHECK(cudaStreamSynchronize(cuda_ctx_dst->stream()));
-                    const size_t n = std::min<size_t>(4096, ggml_nbytes(dst));
-                    std::vector<unsigned char> s(n), d(n);
-                    ggml_cuda_set_device(cuda_ctx_src->device);
-                    CUDA_CHECK(cudaMemcpy(s.data(), src->data, n, cudaMemcpyDeviceToHost));
-                    ggml_cuda_set_device(cuda_ctx_dst->device);
-                    CUDA_CHECK(cudaMemcpy(d.data(), dst->data, n, cudaMemcpyDeviceToHost));
-                    bool same = true;
-                    for (size_t k = 0; k < n; ++k) {
-                        if (s[k] != d[k]) {
-                            same = false;
-                            break;
-                        }
-                    }
-                    if (!same) { ++n_cpy_corrupt; }
-                    fprintf(stderr, "[cpy_verify] #%llu %d->%d %zu bytes %s (total=%llu corrupt=%llu)\n",
-                            (unsigned long long) i_cpy, cuda_ctx_src->device, cuda_ctx_dst->device,
-                            ggml_nbytes(dst), same ? "OK" : "CORRUPT",
-                            (unsigned long long) n_cpy, (unsigned long long) n_cpy_corrupt);
-                }
-            }
 #endif // GGML_CUDA_NO_PEER_COPY
         }
 
@@ -2933,12 +2898,6 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         // the chunks were launched during capture, otherwise launch them here
         for (cudaGraphExec_t instance : graph->instances) {
             CUDA_CHECK(cudaGraphLaunch(instance, cuda_ctx->stream()));
-        }
-        if (std::getenv("GGML_CUDA_AR_STREAM_DBG")) {
-            static uint64_t n_launch = 0;
-            fprintf(stderr, "[graph_launch] #%llu dev=%d launch_stream=%p curr_stream_no=%d\n",
-                    (unsigned long long) n_launch++, cuda_ctx->device,
-                    (void *) cuda_ctx->stream(), (int) cuda_ctx->curr_stream_no);
         }
 #else
         GGML_UNUSED(graph_key);
