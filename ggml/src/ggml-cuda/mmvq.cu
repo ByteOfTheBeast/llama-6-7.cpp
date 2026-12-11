@@ -654,7 +654,8 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
     }
     if (table_id == MMVQ_PARAMETERS_P100) {
         // P100 (sm_60): the K-quant decode GEMVs run best at 2 warps per row, IQ4_XS joins
-        // that set (dominant quant in UD models); everything else follows the TURING table
+        // that set (dominant quant in UD models); Q8_0 added 2026-12-11 for the Qwen4 MoE
+        // (Q8_0-dominant attn/HC weights) — A/B-verified. Everything else follows TURING.
         if (ncols_dst == 1) {
             switch (type) {
                 case GGML_TYPE_Q2_K:
@@ -663,6 +664,7 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
                 case GGML_TYPE_Q5_K:
                 case GGML_TYPE_Q6_K:
                 case GGML_TYPE_IQ4_XS:
+                case GGML_TYPE_Q8_0:
                     return 2;
                 default:
                     return 4;
