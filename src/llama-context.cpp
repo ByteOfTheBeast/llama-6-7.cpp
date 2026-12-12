@@ -273,9 +273,10 @@ llama_context::llama_context(
         }
     }
 
-    cparams.op_offload     = params.op_offload;
-    cparams.kv_unified     = params.kv_unified;
-    cparams.moe_cache_size = params.moe_cache_size;
+    cparams.op_offload           = params.op_offload;
+    cparams.kv_unified           = params.kv_unified;
+    cparams.no_pipeline_parallel = params.no_pipeline_parallel;
+    cparams.moe_cache_size       = params.moe_cache_size;
 
     // initialized later
     cparams.pipeline_parallel = false;
@@ -432,6 +433,7 @@ llama_context::llama_context(
         // TODO: move these checks to ggml_backend_sched
         // enabling pipeline parallelism in the scheduler increases memory usage, so it is only done when necessary
         bool pipeline_parallel =
+            !cparams.no_pipeline_parallel &&
             model.n_devices() > 1 &&
             model.n_gpu_layers() > model.hparams.n_layer_all &&
             model.split_mode() == LLAMA_SPLIT_MODE_LAYER &&
@@ -462,6 +464,8 @@ llama_context::llama_context(
 
         if (cparams.pipeline_parallel) {
             LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
+        } else if (cparams.no_pipeline_parallel) {
+            LLAMA_LOG_INFO("%s: pipeline parallelism disabled (--no-pipeline-parallel)\n", __func__);
         }
 
         if (cparams.moe_cache_size > 0) {
@@ -4179,6 +4183,7 @@ llama_context_params llama_context_default_params() {
         /*.op_offload                  =*/ true,
         /*.swa_full                    =*/ true,
         /*.kv_unified                  =*/ false,
+        /*.no_pipeline_parallel        =*/ false,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
