@@ -1316,7 +1316,11 @@ static void mul_mat_vec_q_moe_launch(
         const uint32_t ncols_dst, const uint32_t ids_stride,
         const int warp_size, const int nchannels_dst, cudaStream_t stream) {
 
-    constexpr int rows_per_block = 2; // 2 gives best perf based on tuning
+    // Upstream's "2 gives best perf based on tuning" was measured on GPUs with native DP4A. On
+    // sm_60, which has none, the equivalent knob in the non-MoE MMVQ kernel was worth +23% when
+    // raised from 1 to 4, and this kernel carries the whole expert FFN. Note the constant is not
+    // architecture-gated: every GPU gets the value here, and only sm_60 has been measured.
+    constexpr int rows_per_block = 4;
     const int64_t nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
     const dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr));
     const dim3 block_dims(warp_size, ncols_dst);
