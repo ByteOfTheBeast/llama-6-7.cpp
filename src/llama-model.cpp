@@ -691,6 +691,18 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         if (std::regex_match(tensor_name, pattern_attn_gate_weight)) {
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "attn_output.weight", "ssm_out.weight");
         }
+        // the fused [beta|alpha] matmul is replicated: splitting its output rows puts the beta rows
+        // on some devices and the alpha rows on others, but the gated delta net needs both for the
+        // same head on one device. Replicating costs one small GEMM per layer.
+        // ssm_dt and ssm_a are the per-head vectors that matmul's output is combined with, so they
+        // are replicated too; a split one would make the add/mul feeding the net mix a replicated
+        // and a split operand. Only qwen4exp ships the fused tensor, hence the arch check.
+        if (ud->model->arch == LLM_ARCH_QWEN4EXP &&
+                (std::regex_match(tensor_name, pattern_ssm_beta_alpha_cat) ||
+                 std::regex_match(tensor_name, pattern_ssm_dt) ||
+                 std::regex_match(tensor_name, pattern_ssm_a))) {
+            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+        }
         if (std::regex_match(tensor_name, pattern_ssm_dt) || std::regex_match(tensor_name, pattern_ssm_a)) {
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "ssm_out.weight");
         }
