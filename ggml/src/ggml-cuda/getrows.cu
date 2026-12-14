@@ -230,16 +230,30 @@ static void get_rows_cuda_kq(
         s10, s11, s12/*, s13*/);
 }
 
+// ne00 bound for the flattened gather kernel, resolved once. Read at most twice per process,
+// never per launch, so the dispatch path stays free of getenv.
+static int64_t ggml_cuda_getrows_flat_max() {
+    static const int64_t v = getenv("GGML_CUDA_GETROWS_FLAT_MAX") ? atoll(getenv("GGML_CUDA_GETROWS_FLAT_MAX")) : 1;
+    return v;
+}
+
 // The general kernel gives each gathered row its own block, which is a poor fit when the rows
 // are only a few elements wide: a scalar gather over a large index array then launches one
 // mostly-idle block per gathered row. Flatten (row, element) into a single thread index instead.
-// Kept to ne00 <= 2 so it can never take work away from the vectorised same-type path, whose
-// smallest useful width is 4 (f32) / 8 (f16).
+//
+// GGML_CUDA_GETROWS_FLAT_MAX sets the ne00 bound above which the flattened kernel is no longer
+// worth it; the default of 1 keeps it clear of the vectorised same-type path below, whose
+// smallest useful width is 4 (f32) / 8 (f16). Qwen4's per-layer gather is ne00=1 with
+// ne10=64, ne11=128, which the general kernel runs as 8192 blocks holding one live thread each.
+// Widening the bound further is not free: at 128 the ne00=4 gathers also move over and decode
+// loses ~0.5%, so the default stays minimal. Measured on sm_60, output byte-identical.
 template<typename src0_t, typename dst_t>
 static __global__ void k_get_rows_float_narrow(
         const src0_t * src0_ptr, const int32_t * src1_ptr, dst_t * dst_ptr,
-        const int64_t ne00, const int64_t ne10,
-        const size_t s1, const size_t nb01, const size_t s10) {
+        const int64_t ne00, const int64_t ne10, const int64_t ne11, const int64_t ne12,
+        const size_t s1, const size_t s2, const size_t s3,
+        const size_t nb01, const size_t nb02, const size_t nb03,
+        const size_t s10, const size_t s11, const size_t s12) {
 
     ggml_cuda_pdl_lc();
     const src0_t  * GGML_CUDA_RESTRICT src0 = src0_ptr;
@@ -248,18 +262,22 @@ static __global__ void k_get_rows_float_narrow(
     ggml_cuda_pdl_sync();
 
     const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
-    if (i >= ne00*ne10) {
+    if (i >= ne00*ne10*ne11*ne12) {
         return;
     }
 
-    const int64_t i10 = i / ne00;
-    const int64_t i00 = i - i10*ne00;
+    int64_t t = i / ne00;
+    const int64_t i00 = i - t*ne00;
+    const int64_t i10 = t % ne10;
+    t /= ne10;
+    const int64_t i11 = t % ne11;
+    const int64_t i12 = t / ne11;
 
-    const int i01 = src1[i10*s10];
+    const int i01 = src1[i10*s10 + i11*s11 + i12*s12];
 
-    const src0_t * GGML_CUDA_RESTRICT src0_row = (const src0_t *)((const char *) src0 + i01*nb01);
+    const src0_t * GGML_CUDA_RESTRICT src0_row = (const src0_t *)((const char *) src0 + i01*nb01 + i11*nb02 + i12*nb03);
 
-    dst[i10*s1 + i00] = ggml_cuda_cast<dst_t>(src0_row[i00]);
+    dst[i10*s1 + i11*s2 + i12*s3 + i00] = ggml_cuda_cast<dst_t>(src0_row[i00]);
 }
 
 template<typename src0_t, typename dst_t>
@@ -286,16 +304,20 @@ static void get_rows_cuda_float(
     GGML_ASSERT(ne11 <= std::numeric_limits<uint32_t>::max() / ne12);
     const uint3 ne12_fdv = init_fastdiv_values(ne12);
 
-    if (ne00 <= 2 && ne11 == 1 && ne12 == 1) {
-        const int64_t n_flat    = ne00*ne10;
+    // one thread per element; a block per row leaves most threads idle when rows are this short
+    static const int64_t flat_max = ggml_cuda_getrows_flat_max();
+    if ((ne00 <= 2 && ne11 == 1 && ne12 == 1) || ne00 <= flat_max) {
+        const int64_t n_flat    = ne00*ne10*ne11*ne12;
         const int64_t block_num = (n_flat + CUDA_GET_ROWS_BLOCK_SIZE - 1) / CUDA_GET_ROWS_BLOCK_SIZE;
 
         const ggml_cuda_kernel_launch_params launch_params =
             ggml_cuda_kernel_launch_params{dim3(block_num, 1, 1), block_dims, 0, stream};
         ggml_cuda_kernel_launch(k_get_rows_float_narrow<src0_t, dst_t>, launch_params,
             src0_d, src1_d, dst_d,
-            ne00, ne10,
-            s1, nb01, s10);
+            ne00, ne10, ne11, ne12,
+            s1, s2, s3,
+            nb01, nb02, nb03,
+            s10, s11, s12);
         return;
     }
 
