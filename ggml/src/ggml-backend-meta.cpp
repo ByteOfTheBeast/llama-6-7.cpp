@@ -911,7 +911,14 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         GGML_ASSERT(src_ss[4].axis == GGML_BACKEND_SPLIT_AXIS_1 || beta_mirrored);
         // state shape is [S_v, S_v, H_v, n_seqs] (s0 only); the heads dim is its own axis 2,
         // so a head-aligned split on the input cache lands on axis 2 here.
-        GGML_ASSERT(src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_2 || src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_1 || src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_0);
+        // The state can also arrive MIRRORED, which is what happens with --no-kv-offload: the
+        // recurrent cache is then allocated on the CPU instead of a device buffer, so the model
+        // has no split config for it and the lookup falls through to the MIRRORED default. That
+        // is a valid layout for this op for the same reason a replicated gate and beta are: every
+        // device holds the whole state, and the head-aligned output split below still applies.
+        const bool state_mirrored = src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED;
+        GGML_ASSERT(src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_2 || src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_1 ||
+                src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_0 || state_mirrored);
         return {GGML_BACKEND_SPLIT_AXIS_0, {0}, {1}, 1};
     };
 
@@ -2454,6 +2461,23 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             };
 
             int i_start = 0;
+            // Index of the last node that is not a host view, and the node index the graph must
+            // end at. The loop skips host views, so when they sit at the end of the graph (as the
+            // recurrent state store does with --no-kv-offload) no remaining node satisfies
+            // "i + 1 == n_nodes" and the graph would never close into a subgraph. Closing at the
+            // last real node is equivalent: everything after it is a host view no device computes.
+            int i_last  = -1;
+            int i_end   = cgraph->n_nodes;
+            for (int i = cgraph->n_nodes - 1; i >= 0; i--) {
+                ggml_tensor * node = cgraph->nodes[i];
+                if (node->view_src != nullptr && node->view_src->op == GGML_OP_NONE &&
+                        ggml_backend_buffer_is_host(node->view_src->buffer)) {
+                    i_end = i;
+                    continue;
+                }
+                i_last = i;
+                break;
+            }
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
                 if (node->view_src != nullptr && node->view_src->op == GGML_OP_NONE && ggml_backend_buffer_is_host(node->view_src->buffer)) {
@@ -2463,7 +2487,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 if (split_state.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL) {
                     max_tmp_size = std::max(max_tmp_size, ggml_nbytes(node));
                 }
-                const bool new_subgraph = i + 1 == cgraph->n_nodes || split_state.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL;
+                const bool new_subgraph = i == i_last || split_state.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL;
                 if (!new_subgraph) {
                     continue;
                 }
@@ -2511,7 +2535,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 n_subgraphs++;
                 i_start = i + 1;
             }
-            GGML_ASSERT(i_start == cgraph->n_nodes);
+            GGML_ASSERT(i_start == i_end);
         }
 
         backend_ctx->uid         = cgraph->uid;
