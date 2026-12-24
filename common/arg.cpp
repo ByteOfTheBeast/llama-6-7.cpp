@@ -2900,6 +2900,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_SPLIT_MODE"));
     add_opt(common_arg(
+        {"--no-pipeline-parallel"},
+        "disable the multi-GPU pipeline parallelism (the layer split auto-enables it when it fits in memory; "
+        "disabling it uses less VRAM and can improve single-slot generation and prompt processing speeds)",
+        [](common_params & params) {
+            params.no_pipeline_parallel = true;
+        }
+    ).set_env("LLAMA_ARG_NO_PIPELINE_PARALLEL"));
+    add_opt(common_arg(
         {"-ts", "--tensor-split"}, "N0,N1,N2,...",
         "fraction of the model to offload to each GPU, comma-separated list of proportions, e.g. 3,1",
         [](common_params & params, const std::string & value) {

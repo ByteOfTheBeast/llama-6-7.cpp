@@ -46,16 +46,24 @@ static bool fp16_available(const int cc) {
         (GGML_CUDA_CC_IS_MTHREADS(cc) && cc >= GGML_CUDA_CC_PH1);
 }
 
+// sm_61 (P4) stays carved out like upstream: its fp16 path is slow there.
+// sm_60 (P100) was carved out the same way (upstream ggml-org/llama.cpp#25593
+// measured the default fp16 cuBLAS algorithm as noisy there). It is back in,
+// because ggml_cuda_cublas_algo() pins GP100 to the blocked-accumulation
+// ALGO6 family, which measured 10x closer to the fp32 reference than the
+// default that caused the carve-out (P100 set 51).
 static bool fast_fp16_available(const int cc) {
     return GGML_CUDA_CC_IS_AMD(cc) ||
-        (GGML_CUDA_CC_IS_NVIDIA(cc) && fp16_available(cc) && ggml_cuda_highest_compiled_arch(cc) != 610) ||
+        (GGML_CUDA_CC_IS_NVIDIA(cc) && fp16_available(cc) &&
+         ggml_cuda_highest_compiled_arch(cc) != 610) ||
         (GGML_CUDA_CC_IS_MTHREADS(cc) && fp16_available(cc));
 }
 
 // To be used for feature selection of external libraries, e.g. cuBLAS.
 static bool fast_fp16_hardware_available(const int cc) {
-    return (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_PASCAL && cc != 610) || GGML_CUDA_CC_IS_AMD(cc) ||
-        (GGML_CUDA_CC_IS_MTHREADS(cc) && cc >= GGML_CUDA_CC_QY2);
+    return (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_PASCAL && cc != 610) ||
+           GGML_CUDA_CC_IS_AMD(cc) ||
+           (GGML_CUDA_CC_IS_MTHREADS(cc) && cc >= GGML_CUDA_CC_QY2);
 }
 
 // To be used for feature selection of external libraries, e.g. cuBLAS.

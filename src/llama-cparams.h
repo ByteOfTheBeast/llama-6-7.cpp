@@ -56,6 +56,7 @@ struct llama_cparams {
     bool op_offload;
     bool kv_unified;
     bool kv_quantized;       // quantized K or V cache: the cache may rotate Q/K/V and the attention output
+    bool no_pipeline_parallel; // force-disable the auto pipeline parallelism (llama_context_params)
     bool pipeline_parallel;
     bool training;           // set by llama_opt_init()
     bool moe_random_routing; // benchmark only: random expert ids in the MoE GEMMs

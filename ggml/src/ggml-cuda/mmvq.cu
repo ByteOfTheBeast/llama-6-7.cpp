@@ -113,7 +113,8 @@ enum mmvq_parameter_table_id {
     MMVQ_PARAMETERS_RDNA3_5, // RDNA3.5 and RDNA4_M: default parameters
     MMVQ_PARAMETERS_RDNA4,
     MMVQ_PARAMETERS_GB10,
-    MMVQ_PARAMETERS_ORIN
+    MMVQ_PARAMETERS_ORIN,
+    MMVQ_PARAMETERS_P100
 };
 
 static constexpr __device__ mmvq_parameter_table_id get_device_table_id() {
@@ -129,6 +130,8 @@ static constexpr __device__ mmvq_parameter_table_id get_device_table_id() {
     return MMVQ_PARAMETERS_RDNA3_5;
 #elif defined(GCN) || defined(CDNA)
     return MMVQ_PARAMETERS_GCN;
+#elif __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
+    return MMVQ_PARAMETERS_P100;
 #elif __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA && __CUDA_ARCH__ < GGML_CUDA_CC_AMPERE
     return MMVQ_PARAMETERS_TURING;
 #elif __CUDA_ARCH__ == GGML_CUDA_CC_GB10
@@ -163,6 +166,9 @@ static __host__ mmvq_parameter_table_id get_device_table_id(int cc) {
     }
     if (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_VOLTA && ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_AMPERE) {
         return MMVQ_PARAMETERS_TURING;
+    }
+    if (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_PASCAL) {
+        return MMVQ_PARAMETERS_P100;
     }
     if (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_GB10) {
         return MMVQ_PARAMETERS_GB10;
@@ -646,6 +652,26 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
                 return 1;
         }
     }
+    if (table_id == MMVQ_PARAMETERS_P100) {
+        // P100 (sm_60): the K-quant decode GEMVs run best at 2 warps per row, IQ4_XS joins
+        // that set (dominant quant in UD models); Q8_0 added 2026-12-11 for the Qwen4 MoE
+        // (Q8_0-dominant attn/HC weights) — A/B-verified. Everything else follows TURING.
+        if (ncols_dst == 1) {
+            switch (type) {
+                case GGML_TYPE_Q2_K:
+                case GGML_TYPE_Q3_K:
+                case GGML_TYPE_Q4_K:
+                case GGML_TYPE_Q5_K:
+                case GGML_TYPE_Q6_K:
+                case GGML_TYPE_IQ4_XS:
+                case GGML_TYPE_Q8_0:
+                    return 2;
+                default:
+                    return 4;
+            }
+        }
+        return calc_nwarps(type, ncols_dst, MMVQ_PARAMETERS_TURING);
+    }
     if (table_id == MMVQ_PARAMETERS_GB10) {
         const int generic = calc_nwarps(type, ncols_dst, MMVQ_PARAMETERS_GENERIC);
         // Only worth the wider block when it actually retires the K loop in half the trips (Observation)
@@ -692,6 +718,26 @@ static constexpr __host__ __device__ bool mmvq_two_rows_ncols1(ggml_type type) {
 static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int ncols_dst, int table_id, bool small_k = false, int nwarps = 1) {
     if (table_id == MMVQ_PARAMETERS_RDNA2) {
         switch (ncols_dst) { // tuned on Radeon RX 6600M (gfx1032)
+            case 2:
+            case 3:
+            case 4:
+            case 5:
+            case 6:
+            case 7:
+            case 8:
+                return 2;
+            default:
+                return 1;
+        }
+    }
+    if (table_id == MMVQ_PARAMETERS_P100) {
+        switch (ncols_dst) {
+            case 1:
+                // P100 (sm_60): 2 rows per warp for the 2-warp K-quant GEMVs.
+                if (small_k) {
+                    return 2*nwarps;
+                }
+                return nwarps;
             case 2:
             case 3:
             case 4:
@@ -1270,7 +1316,11 @@ static void mul_mat_vec_q_moe_launch(
         const uint32_t ncols_dst, const uint32_t ids_stride,
         const int warp_size, const int nchannels_dst, cudaStream_t stream) {
 
-    constexpr int rows_per_block = 2; // 2 gives best perf based on tuning
+    // Upstream's "2 gives best perf based on tuning" was measured on GPUs with native DP4A. On
+    // sm_60, which has none, the equivalent knob in the non-MoE MMVQ kernel was worth +23% when
+    // raised from 1 to 4, and this kernel carries the whole expert FFN. Note the constant is not
+    // architecture-gated: every GPU gets the value here, and only sm_60 has been measured.
+    constexpr int rows_per_block = 4;
     const int64_t nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
     const dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr));
     const dim3 block_dims(warp_size, ncols_dst);
@@ -1369,6 +1419,22 @@ static void mul_mat_vec_q_switch_ncols_dst(
                 (is_nvidia_pascal_older && std::find(slow_pascal.begin(), slow_pascal.end(), type) != slow_pascal.end()) ||
                 GGML_CUDA_CC_IS_RDNA(cc)) {
             use = false;
+        }
+
+        // P100 (sm_60): pair the 2-warp K-quant decode GEMVs with small_k so the block widens
+        // to 2 rows per warp (calc_rows_per_block), matching the P100 table above
+        if (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_PASCAL &&
+                c_ncols_dst == 1 && nwarps > 1) {
+            switch (type) {
+                case GGML_TYPE_Q3_K:
+                case GGML_TYPE_Q4_K:
+                case GGML_TYPE_Q5_K:
+                case GGML_TYPE_Q6_K:
+                case GGML_TYPE_IQ4_XS:
+                    return true;
+                default:
+                    break;
+            }
         }
 
         return use;

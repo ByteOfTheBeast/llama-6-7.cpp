@@ -819,10 +819,11 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
     };
 
     auto handle_get_rows = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
-        if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_0 && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
-            return src_ss[0];
-        }
-        return handle_generic(src_ss, /*scalar_only =*/ true);
+        const ggml_backend_meta_split_state r =
+                src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_0 && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED
+                ? src_ss[0]
+                : handle_generic(src_ss, /*scalar_only =*/ true);
+        return r;
     };
 
     auto handle_set_rows = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
@@ -898,20 +899,26 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             }
             return src_ss[0];
         }
-        if (replay) {
-            GGML_ASSERT(src_ss[6].axis == GGML_BACKEND_SPLIT_AXIS_1);
-            GGML_ASSERT(src_ss[7].axis == GGML_BACKEND_SPLIT_AXIS_1);
-            GGML_ASSERT(src_ss[8].axis == GGML_BACKEND_SPLIT_AXIS_1);
-            GGML_ASSERT(src_ss[9].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
-        }
+        // q, k and v carry the head split. gate and beta are per-head too, but a model with the fused
+        // [beta|alpha] matmul has to replicate it, which leaves both operands replicated here; the
+        // per-head values still line up, since every device holds all heads for them.
+        const bool gate_mirrored = src_ss[3].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED;
+        const bool beta_mirrored = src_ss[4].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED;
         GGML_ASSERT(src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_1);
         GGML_ASSERT(src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_1);
         GGML_ASSERT(src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_1);
-        GGML_ASSERT(src_ss[3].axis == GGML_BACKEND_SPLIT_AXIS_1);
-        GGML_ASSERT(src_ss[4].axis == GGML_BACKEND_SPLIT_AXIS_1);
+        GGML_ASSERT(src_ss[3].axis == GGML_BACKEND_SPLIT_AXIS_1 || gate_mirrored);
+        GGML_ASSERT(src_ss[4].axis == GGML_BACKEND_SPLIT_AXIS_1 || beta_mirrored);
         // state shape is [S_v, S_v, H_v, n_seqs] (s0 only); the heads dim is its own axis 2,
         // so a head-aligned split on the input cache lands on axis 2 here.
-        GGML_ASSERT(src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_2 || src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_1 || src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_0);
+        // The state can also arrive MIRRORED, which is what happens with --no-kv-offload: the
+        // recurrent cache is then allocated on the CPU instead of a device buffer, so the model
+        // has no split config for it and the lookup falls through to the MIRRORED default. That
+        // is a valid layout for this op for the same reason a replicated gate and beta are: every
+        // device holds the whole state, and the head-aligned output split below still applies.
+        const bool state_mirrored = src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED;
+        GGML_ASSERT(src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_2 || src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_1 ||
+                src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_0 || state_mirrored);
         return {GGML_BACKEND_SPLIT_AXIS_0, {0}, {1}, 1};
     };
 
@@ -2454,6 +2461,23 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             };
 
             int i_start = 0;
+            // Index of the last node that is not a host view, and the node index the graph must
+            // end at. The loop skips host views, so when they sit at the end of the graph (as the
+            // recurrent state store does with --no-kv-offload) no remaining node satisfies
+            // "i + 1 == n_nodes" and the graph would never close into a subgraph. Closing at the
+            // last real node is equivalent: everything after it is a host view no device computes.
+            int i_last  = -1;
+            int i_end   = cgraph->n_nodes;
+            for (int i = cgraph->n_nodes - 1; i >= 0; i--) {
+                ggml_tensor * node = cgraph->nodes[i];
+                if (node->view_src != nullptr && node->view_src->op == GGML_OP_NONE &&
+                        ggml_backend_buffer_is_host(node->view_src->buffer)) {
+                    i_end = i;
+                    continue;
+                }
+                i_last = i;
+                break;
+            }
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
                 if (node->view_src != nullptr && node->view_src->op == GGML_OP_NONE && ggml_backend_buffer_is_host(node->view_src->buffer)) {
@@ -2463,7 +2487,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 if (split_state.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL) {
                     max_tmp_size = std::max(max_tmp_size, ggml_nbytes(node));
                 }
-                const bool new_subgraph = i + 1 == cgraph->n_nodes || split_state.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL;
+                const bool new_subgraph = i == i_last || split_state.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL;
                 if (!new_subgraph) {
                     continue;
                 }
@@ -2511,7 +2535,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 n_subgraphs++;
                 i_start = i + 1;
             }
-            GGML_ASSERT(i_start == cgraph->n_nodes);
+            GGML_ASSERT(i_start == i_end);
         }
 
         backend_ctx->uid         = cgraph->uid;
@@ -2743,6 +2767,45 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                     ggml_cgraph * cgraph_ij = bcj.cgraphs[i].cgraph_main;
                     nodes.push_back(cgraph_ij->nodes[cgraph_ij->n_nodes-1]);
                 }
+
+                // DEBUG: GGML_META_AR_DUMP=<prefix> dumps the pre-AR tensors of
+                // AR #GGML_META_AR_DUMP_IDX (default 128) from every backend.
+                if (const char * dump_prefix = std::getenv("GGML_META_AR_DUMP")) {
+                    static uint64_t n_ar_dump = 0;
+                    uint64_t want = 128;
+                    if (const char * s = std::getenv("GGML_META_AR_DUMP_IDX")) {
+                        want = std::strtoull(s, nullptr, 10);
+                    }
+                    if (n_ar_dump >= want && n_ar_dump < want + 1500) {
+                        {
+                            ggml_tensor * tn = nodes[0];
+                            fprintf(stderr, "[meta_ar_dump] #%llu %s ne=%lld\n",
+                                    (unsigned long long) n_ar_dump,
+                                    tn->name ? tn->name : "?",
+                                    (long long) ggml_nelements(tn));
+                        }
+                        for (size_t j = 0; j < n_backends; j++) {
+                            auto & bcj = backend_ctx->backend_configs[j];
+                            // buffer get_tensor copies on the per-thread stream, which is
+                            // NOT ordered with the compute stream -- sync first or the
+                            // dump captures a mid-write state
+                            ggml_backend_synchronize(bcj.backend);
+                            ggml_tensor * t = nodes[j];
+                            std::vector<char> buf(ggml_nbytes(t));
+                            ggml_backend_tensor_get(t, buf.data(), 0, ggml_nbytes(t));
+                            char path[4096];
+                            std::snprintf(path, sizeof(path), "%s_%llu_%llu.bin",
+                                           dump_prefix, (unsigned long long) n_ar_dump, (unsigned long long) j);
+                            std::FILE * f = std::fopen(path, "wb");
+                            if (f) {
+                                std::fwrite(buf.data(), 1, buf.size(), f);
+                                std::fclose(f);
+                            }
+                        }
+                    }
+                    n_ar_dump++;
+                }
+
                 backend_allreduce_success = backend_ctx->comm_allreduce(backend_ctx->comm_ctx, nodes.data());
             }
 
@@ -2751,6 +2814,35 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 if (status != GGML_STATUS_SUCCESS) {
                     return status;
                 }
+            }
+
+            // DEBUG: GGML_META_AR_POST_DUMP=<prefix> dumps the post-AR tensors
+            // of AR #GGML_META_AR_DUMP_IDX .. +300 from every backend.
+            if (const char * dump_prefix = std::getenv("GGML_META_AR_POST_DUMP")) {
+                static uint64_t n_ar_post_dump = 0;
+                uint64_t want = 0;
+                if (const char * s = std::getenv("GGML_META_AR_DUMP_IDX")) {
+                    want = std::strtoull(s, nullptr, 10);
+                }
+                if (n_ar_post_dump >= want && n_ar_post_dump < want + 1500) {
+                    for (size_t j = 0; j < n_backends; j++) {
+                        auto & bcj = backend_ctx->backend_configs[j];
+                        ggml_backend_synchronize(bcj.backend);
+                        ggml_cgraph * cgraph_ij = bcj.cgraphs[i].cgraph_main;
+                        ggml_tensor * t = cgraph_ij->nodes[cgraph_ij->n_nodes - 1];
+                        std::vector<char> buf(ggml_nbytes(t));
+                        ggml_backend_tensor_get(t, buf.data(), 0, ggml_nbytes(t));
+                        char path[4096];
+                        std::snprintf(path, sizeof(path), "%s_post_%llu_%llu.bin",
+                                       dump_prefix, (unsigned long long) n_ar_post_dump, (unsigned long long) j);
+                        std::FILE * f = std::fopen(path, "wb");
+                        if (f) {
+                            std::fwrite(buf.data(), 1, buf.size(), f);
+                            std::fclose(f);
+                        }
+                    }
+                }
+                n_ar_post_dump++;
             }
         }
     }
