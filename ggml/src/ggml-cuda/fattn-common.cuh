@@ -1080,7 +1080,10 @@ void launch_fattn(
     int parallel_blocks = max_blocks_per_sm;
 
     // ne11 already folds in the chunk cap; chunked implies !use_sparse (kv_chunk is INT64_MAX otherwise).
-    const int64_t n_kv = use_sparse ? n_kv_max : ne11;
+    // With kv_rows the K/V buffers are allocated twice as long as the mask, because the row list
+    // indexes into a padded cache while the mask has one column per logical position. Bounding the
+    // kernel by K->ne[1] there would read the mask past its end, so cap by the mask's own width.
+    const int64_t n_kv = use_sparse ? n_kv_max : std::min(ne11, n_kv_cols);
     const int ntiles_KV = (n_kv + nbatch_fa - 1) / nbatch_fa; // Max. number of parallel blocks limited by KV cache length.
 
     dim3 blocks_num;
